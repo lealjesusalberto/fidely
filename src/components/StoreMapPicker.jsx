@@ -238,6 +238,54 @@ export default function StoreMapPicker({
     return results;
   };
 
+  // Parsear coordenadas en formato decimal ("10.4806, -66.9036") o DMS ("10°19'14.7\"N 65°58'44.6\"W")
+  const parseCoordinatesInput = (input) => {
+    if (!input) return null;
+    const trimmed = input.trim();
+
+    // 1. Formato decimal (ej. "10.4806, -66.9036" o "10.4806 -66.9036")
+    const decMatch = trimmed.match(/^\s*(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)\s*$/);
+    if (decMatch) {
+      const lat = parseFloat(decMatch[1]);
+      const lng = parseFloat(decMatch[2]);
+      if (!isNaN(lat) && !isNaN(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
+        return { lat, lng };
+      }
+    }
+
+    // 2. Formato DMS (ej. 10°19'14.7"N 65°58'44.6"W o 10° 19' 14.7" N, 65° 58' 44.6" O)
+    const dmsRegex = /(\d+(?:\.\d+)?)\s*[°º]\s*(\d+(?:\.\d+)?)?\s*['′]?\s*(\d+(?:\.\d+)?)?\s*(?:["″]|'')?\s*([NSEWO])/gi;
+    const matches = [...trimmed.matchAll(dmsRegex)];
+    if (matches.length >= 2) {
+      const toDecimal = (m) => {
+        const deg = parseFloat(m[1] || '0');
+        const min = parseFloat(m[2] || '0');
+        const sec = parseFloat(m[3] || '0');
+        const dir = (m[4] || '').toUpperCase();
+        let val = deg + (min / 60) + (sec / 3600);
+        if (dir === 'S' || dir === 'W' || dir === 'O') val = -val;
+        return { val, dir };
+      };
+
+      const first = toDecimal(matches[0]);
+      const second = toDecimal(matches[1]);
+      let lat = first.val;
+      let lng = second.val;
+
+      // Por si el usuario pegó longitud primero y latitud después
+      if ((first.dir === 'E' || first.dir === 'W' || first.dir === 'O') && (second.dir === 'N' || second.dir === 'S')) {
+        lat = second.val;
+        lng = first.val;
+      }
+
+      if (!isNaN(lat) && !isNaN(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
+        return { lat, lng };
+      }
+    }
+
+    return null;
+  };
+
   // Búsqueda de dirección con Photon + Nominatim y soporte de intersecciones / coordenadas
   const handleSearchLocation = async (e) => {
     if (e && e.preventDefault) e.preventDefault();
@@ -250,10 +298,10 @@ export default function StoreMapPicker({
     setSearchResults([]);
 
     try {
-      // Si el usuario pegó coordenadas directas (ej. "10.4806, -66.9036")
-      const coordMatch = q.match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
-      if (coordMatch) {
-        applyMapPoint(coordMatch[1], coordMatch[2], 17);
+      // Si el usuario pegó coordenadas directas (decimales o DMS como 10°19'14.7"N 65°58'44.6"W)
+      const parsedCoords = parseCoordinatesInput(q);
+      if (parsedCoords) {
+        applyMapPoint(parsedCoords.lat, parsedCoords.lng, 17);
         setIsSearching(false);
         return;
       }
@@ -382,7 +430,7 @@ export default function StoreMapPicker({
             <Search size={14} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dim)' }} />
             <input
               type="text"
-              placeholder="Buscar ciudad, calle o punto de referencia en el mapa..."
+              placeholder="Buscar dirección, ciudad o coordenadas (ej. 10°19'14.7&quot;N 65°58'44.6&quot;W)..."
               value={searchQuery}
               onChange={(e) => {
                 setSearchQuery(e.target.value);
