@@ -51,6 +51,8 @@ export default function StoreMapPicker({
   const circleRef = useRef(null);
 
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState([]);
+  const [searchError, setSearchError] = useState('');
   const [isSearching, setIsSearching] = useState(false);
   const [isLocating, setIsLocating] = useState(false);
 
@@ -158,34 +160,128 @@ export default function StoreMapPicker({
     circleRef.current.setRadius(Number(radius) || 500);
   }, [radius]);
 
-  // Búsqueda de dirección con Nominatim
+  const applyMapPoint = (latNum, lngNum, zoomLevel = 16) => {
+    const lat = parseFloat(parseFloat(latNum).toFixed(6));
+    const lng = parseFloat(parseFloat(lngNum).toFixed(6));
+    if (isNaN(lat) || isNaN(lng)) return;
+
+    if (mapInstanceRef.current && markerRef.current && circleRef.current) {
+      mapInstanceRef.current.setView([lat, lng], zoomLevel);
+      markerRef.current.setLatLng([lat, lng]);
+      circleRef.current.setLatLng([lat, lng]);
+    }
+    if (onChangeLocation) {
+      onChangeLocation({ lat, lng });
+    }
+  };
+
+  const queryGeocodeProviders = async (queryText, centerLat, centerLng) => {
+    const results = [];
+
+    // 1. Photon (OSM CORS-friendly, sesgado hacia el centro actual del mapa)
+    try {
+      const bias = (!isNaN(centerLat) && !isNaN(centerLng)) ? `&lat=${centerLat}&lon=${centerLng}` : '';
+      const photonRes = await fetch(
+        `https://photon.komoot.io/api/?q=${encodeURIComponent(queryText)}&limit=5${bias}`
+      );
+      if (photonRes.ok) {
+        const photonData = await photonRes.json();
+        if (Array.isArray(photonData?.features)) {
+          photonData.features.forEach((f, idx) => {
+            const coords = f.geometry?.coordinates;
+            if (Array.isArray(coords) && coords.length >= 2) {
+              const p = f.properties || {};
+              const labelParts = [p.name, p.street, p.city || p.town || p.village, p.state, p.country].filter(Boolean);
+              results.push({
+                id: `ph-${idx}-${coords[1]}-${coords[0]}`,
+                label: labelParts.join(', ') || queryText,
+                lat: parseFloat(coords[1]),
+                lng: parseFloat(coords[0])
+              });
+            }
+          });
+        }
+      }
+    } catch (photonErr) {
+      console.warn('Photon geocoding fallback:', photonErr);
+    }
+
+    if (results.length > 0) return results;
+
+    // 2. Respaldo Nominatim
+    try {
+      const nomRes = await fetch(
+        `https://nominatim.openstreetmap.org/search?format=json&accept-language=es&q=${encodeURIComponent(queryText)}&limit=5`,
+        { headers: { 'Accept': 'application/json' } }
+      );
+      if (nomRes.ok) {
+        const nomData = await nomRes.json();
+        if (Array.isArray(nomData)) {
+          nomData.forEach((item, idx) => {
+            const lat = parseFloat(item.lat);
+            const lng = parseFloat(item.lon);
+            if (!isNaN(lat) && !isNaN(lng)) {
+              results.push({
+                id: `nom-${idx}-${lat}-${lng}`,
+                label: item.display_name || queryText,
+                lat,
+                lng
+              });
+            }
+          });
+        }
+      }
+    } catch (nomErr) {
+      console.warn('Nominatim geocoding fallback:', nomErr);
+    }
+
+    return results;
+  };
+
+  // Búsqueda de dirección con Photon + Nominatim y soporte de intersecciones / coordenadas
   const handleSearchLocation = async (e) => {
-    if (e) e.preventDefault();
-    if (!searchQuery.trim()) return;
+    if (e && e.preventDefault) e.preventDefault();
+    if (e && e.stopPropagation) e.stopPropagation();
+    const q = searchQuery.trim();
+    if (!q) return;
 
     setIsSearching(true);
+    setSearchError('');
+    setSearchResults([]);
+
     try {
-      const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(searchQuery)}&limit=1`);
-      const data = await res.json();
-      if (data && data.length > 0) {
-        const item = data[0];
-        const lat = parseFloat(parseFloat(item.lat).toFixed(6));
-        const lng = parseFloat(parseFloat(item.lon).toFixed(6));
+      // Si el usuario pegó coordenadas directas (ej. "10.4806, -66.9036")
+      const coordMatch = q.match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
+      if (coordMatch) {
+        applyMapPoint(coordMatch[1], coordMatch[2], 17);
+        setIsSearching(false);
+        return;
+      }
 
-        if (mapInstanceRef.current && markerRef.current && circleRef.current) {
-          mapInstanceRef.current.setView([lat, lng], 16);
-          markerRef.current.setLatLng([lat, lng]);
-          circleRef.current.setLatLng([lat, lng]);
-        }
+      const mapCenter = mapInstanceRef.current?.getCenter?.();
+      const cLat = mapCenter ? mapCenter.lat : defaultCenter[0];
+      const cLng = mapCenter ? mapCenter.lng : defaultCenter[1];
 
-        if (onChangeLocation) {
-          onChangeLocation({ lat, lng });
+      let results = await queryGeocodeProviders(q, cLat, cLng);
+
+      // Si es una intersección (ej. "Calle X con Calle Y") y no hubo resultado exacto, intentar con cada calle por separado
+      if (results.length === 0 && /\b(con|y|entre|esquina|esq\.?)\b/i.test(q)) {
+        const parts = q.split(/\b(?:con|y|entre|esquina|esq\.?)\b/i).map(s => s.trim()).filter(s => s.length >= 3);
+        for (const part of parts) {
+          results = await queryGeocodeProviders(part, cLat, cLng);
+          if (results.length > 0) break;
         }
+      }
+
+      if (results.length > 0) {
+        applyMapPoint(results[0].lat, results[0].lng, 16);
+        setSearchResults(results);
       } else {
-        alert('No se encontró la dirección. Intenta con un punto de referencia más conocido (ej. "Plaza Altamira, Caracas").');
+        setSearchError('No se encontró esa dirección. Prueba agregando la ciudad (ej. "Calle Colón, Caracas" o "Plaza Altamira").');
       }
     } catch (err) {
       console.warn('Error buscando ubicación en mapa:', err);
+      setSearchError('No se pudo conectar con el servicio de búsqueda de direcciones. Puedes mover el pin rojo manualmente.');
     } finally {
       setIsSearching(false);
     }
@@ -279,34 +375,88 @@ export default function StoreMapPicker({
         </button>
       </div>
 
-      {/* Buscador de dirección en el mapa */}
-      <form onSubmit={handleSearchLocation} style={{ display: 'flex', padding: '8px 10px', background: '#FFFFFF', borderBottom: '1px solid #F3EDE6', gap: '6px' }}>
-        <div style={{ position: 'relative', flex: 1 }}>
-          <Search size={14} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dim)' }} />
-          <input
-            type="text"
-            placeholder="Buscar ciudad, calle o punto de referencia en el mapa..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            style={{
-              width: '100%',
-              padding: '6px 10px 6px 30px',
-              borderRadius: '8px',
-              border: '1px solid #EEDCD5',
-              fontSize: '0.75rem',
-              background: '#FAF8F5'
-            }}
-          />
+      {/* Buscador de dirección en el mapa (sin <form> anidado para no chocar con el form del modal) */}
+      <div style={{ display: 'flex', flexDirection: 'column', background: '#FFFFFF', borderBottom: '1px solid #F3EDE6' }}>
+        <div style={{ display: 'flex', padding: '8px 10px', gap: '6px' }}>
+          <div style={{ position: 'relative', flex: 1 }}>
+            <Search size={14} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dim)' }} />
+            <input
+              type="text"
+              placeholder="Buscar ciudad, calle o punto de referencia en el mapa..."
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                if (searchError) setSearchError('');
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  handleSearchLocation(e);
+                }
+              }}
+              style={{
+                width: '100%',
+                padding: '6px 10px 6px 30px',
+                borderRadius: '8px',
+                border: '1px solid #EEDCD5',
+                fontSize: '0.75rem',
+                background: '#FAF8F5',
+                boxSizing: 'border-box'
+              }}
+            />
+          </div>
+          <button
+            type="button"
+            onClick={handleSearchLocation}
+            disabled={isSearching}
+            className="btn btn-secondary"
+            style={{ padding: '6px 12px', fontSize: '0.74rem', fontWeight: 700, cursor: isSearching ? 'wait' : 'pointer' }}
+          >
+            {isSearching ? 'Buscando...' : 'Buscar'}
+          </button>
         </div>
-        <button
-          type="submit"
-          disabled={isSearching}
-          className="btn btn-secondary"
-          style={{ padding: '6px 12px', fontSize: '0.74rem', fontWeight: 700 }}
-        >
-          {isSearching ? 'Buscando...' : 'Buscar'}
-        </button>
-      </form>
+
+        {searchError && (
+          <div style={{ padding: '0 12px 8px', fontSize: '0.72rem', color: '#B91C1C', fontWeight: 600 }}>
+            {searchError}
+          </div>
+        )}
+
+        {searchResults.length > 1 && (
+          <div style={{ padding: '0 10px 8px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            <div style={{ fontSize: '0.68rem', fontWeight: 700, color: '#64748B', paddingLeft: '2px' }}>
+              Resultados encontrados (haz clic para centrar):
+            </div>
+            {searchResults.map((resItem) => (
+              <button
+                key={resItem.id}
+                type="button"
+                onClick={() => {
+                  applyMapPoint(resItem.lat, resItem.lng, 16);
+                  setSearchResults([]);
+                }}
+                style={{
+                  textAlign: 'left',
+                  padding: '6px 10px',
+                  borderRadius: '8px',
+                  border: '1px solid #EEDCD5',
+                  background: '#FAF8F5',
+                  fontSize: '0.73rem',
+                  color: '#1E293B',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px'
+                }}
+              >
+                <MapPin size={12} color="var(--c-primary)" style={{ flexShrink: 0 }} />
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{resItem.label}</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
 
       {/* Contenedor del Mapa */}
       <div
