@@ -402,13 +402,20 @@ export default function App() {
       // Configuración global (tasa oficial del dólar y reglas)
       const unsubConfig = subscribeConfig((remoteConfig) => {
         if (remoteConfig && Object.keys(remoteConfig).length > 0) {
+          const needsIdMigration = remoteConfig.subscriptionPagoMovilId === 'J410679891';
+          const normalizedRemote = needsIdMigration
+            ? { ...remoteConfig, subscriptionPagoMovilId: '20528300' }
+            : remoteConfig;
+          if (needsIdMigration) {
+            saveConfig(normalizedRemote).catch(() => {});
+          }
           setConfig(prev => {
-            const remoteRate = remoteConfig.vesExchangeRate;
+            const remoteRate = normalizedRemote.vesExchangeRate;
             const rateToUse = (typeof remoteRate === 'number' && remoteRate >= 100)
               ? remoteRate
               : prev.vesExchangeRate;
             return {
-              ...remoteConfig,
+              ...normalizedRemote,
               vesExchangeRate: rateToUse
             };
           });
