@@ -75,7 +75,7 @@ export default function StoreSubscriptionPaywallView({
   // Datos de cobro de suscripción (obtenidos de config o valores por defecto para Venezuela)
   const pagoMovilBank = config.subscriptionPagoMovilBank || 'Banco de Venezuela (0102)';
   const pagoMovilPhone = config.subscriptionPagoMovilPhone || '04242098250';
-  const pagoMovilId = config.subscriptionPagoMovilId || 'J410679891';
+  const pagoMovilId = config.subscriptionPagoMovilId || '20528300';
   const pagoMovilHolder = config.subscriptionPagoMovilHolder || 'fidely CLUB / Conecta2';
   const supportWhatsapp = (config.supportWhatsapp || '584242098250').replace(/[^0-9]/g, '');
 

@@ -1904,7 +1904,7 @@ service cloud.firestore {
         subscriptionPriceUsd: parseFloat(configForm.subscriptionPriceUsd) >= 0 ? parseFloat(configForm.subscriptionPriceUsd) : 5.0,
         subscriptionPagoMovilBank: configForm.subscriptionPagoMovilBank || 'Banco de Venezuela (0102)',
         subscriptionPagoMovilPhone: configForm.subscriptionPagoMovilPhone || '04242098250',
-        subscriptionPagoMovilId: configForm.subscriptionPagoMovilId || 'J410679891',
+        subscriptionPagoMovilId: configForm.subscriptionPagoMovilId || '20528300',
         subscriptionPagoMovilHolder: configForm.subscriptionPagoMovilHolder || 'fidely CLUB / Conecta2',
         supportWhatsapp: configForm.supportWhatsapp || '584242098250',
         requireStoreApproval: configForm.requireStoreApproval !== false,
@@ -6364,7 +6364,7 @@ service cloud.firestore {
                     <input
                       type="text"
                       className="form-input"
-                      value={configForm.subscriptionPagoMovilId ?? 'J410679891'}
+                      value={configForm.subscriptionPagoMovilId ?? '20528300'}
                       onChange={(e) => setConfigForm(prev => ({ ...prev, subscriptionPagoMovilId: e.target.value }))}
                     />
                   </div>

@@ -22,7 +22,7 @@ export const DEFAULT_CONFIG = {
   subscriptionPriceUsd: 5.0, // $5 USD mensual a tasa oficial BCV
   subscriptionPagoMovilBank: 'Banco de Venezuela (0102)',
   subscriptionPagoMovilPhone: '04242098250',
-  subscriptionPagoMovilId: 'J410679891',
+  subscriptionPagoMovilId: '20528300',
   subscriptionPagoMovilHolder: 'fidely CLUB / Conecta2',
   supportWhatsapp: '584242098250',
   requireStoreApproval: true // Control para requerir o no aprobación manual de nuevas tiendas
