@@ -40,6 +40,8 @@ import {
   Edit3
 } from 'lucide-react';
 import { saveStore } from '../firebase/firestoreService';
+import { rtdb } from '../firebase/config';
+import { ref as rtdbRef, update as rtdbUpdate } from 'firebase/database';
 import StoreMapPicker from './StoreMapPicker';
 
 export default function StoreProfileModal({
@@ -61,6 +63,7 @@ export default function StoreProfileModal({
   const [address, setAddress] = useState(store.address || '');
   const [manager, setManager] = useState(store.manager || '');
   const [phone, setPhone] = useState(store.phone || '');
+  const [email, setEmail] = useState(safeStore.email || '');
   const [logo, setLogo] = useState(store.logo || '');
   const [logoUrlInput, setLogoUrlInput] = useState('');
   const [cashbackPercent, setCashbackPercent] = useState(store.cashbackPercent ?? config?.defaultCashbackPercent ?? 5.0);
@@ -415,6 +418,20 @@ export default function StoreProfileModal({
       setActiveModalTab('PROFILE');
       return;
     }
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      if (onNotify) onNotify('Por favor ingresa un correo electrónico válido para la tienda.', 'error');
+      setActiveModalTab('PROFILE');
+      return;
+    }
+    const duplicateEmailStore = (stores || []).find(
+      s => s.id !== store.id && (s.email || '').trim().toLowerCase() === cleanEmail
+    );
+    if (duplicateEmailStore) {
+      if (onNotify) onNotify(`El correo ${cleanEmail} ya está en uso por otro comercio (${duplicateEmailStore.name}).`, 'error');
+      setActiveModalTab('PROFILE');
+      return;
+    }
     let effectiveLogo = logo ? logo.trim() : null;
     if (!effectiveLogo) {
       // Generar automáticamente un avatar con iniciales si no ha subido imagen
@@ -475,6 +492,7 @@ export default function StoreProfileModal({
       address: address.trim(),
       manager: manager.trim(),
       phone: phone.trim(),
+      email: cleanEmail,
       logo: effectiveLogo,
       // Diseño de Tarjeta de Fidelización & Catálogo de Sellos
       stampRewards: cleanStampRewards,
@@ -572,6 +590,18 @@ export default function StoreProfileModal({
 
     try {
       await saveStore(updatedStore);
+      if (rtdb && updatedStore.firebaseUid) {
+        try {
+          await rtdbUpdate(rtdbRef(rtdb, `user_comercio/${updatedStore.firebaseUid}`), {
+            email: cleanEmail,
+            phone: phone.trim(),
+            name: name.trim(),
+            updatedAt: new Date().toISOString()
+          });
+        } catch (rtdbErr) {
+          console.warn('Error sincronizando correo/teléfono en RTDB:', rtdbErr);
+        }
+      }
       try {
         localStorage.setItem(`fidely_card_configured_${store.id}`, 'true');
         localStorage.setItem(`fidely_welcome_dismissed_${store.id}`, 'true');
@@ -1385,6 +1415,31 @@ export default function StoreProfileModal({
                   {!phone.trim() && (
                     <div style={{ fontSize: '0.70rem', color: '#DC2626', fontWeight: 700, marginTop: '3px' }}>
                       ⚠️ Teléfono obligatorio para la tienda y atención a clientes
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.76rem', fontWeight: 800, color: 'var(--text-main)', marginBottom: '4px' }}>
+                    Correo Electrónico del Comercio <span style={{ color: '#DC2626' }}>* (Obligatorio)</span>
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="tienda@empresa.com"
+                    style={{
+                      width: '100%',
+                      padding: '9px 12px',
+                      borderRadius: '10px',
+                      border: !email.trim() ? '1.5px solid #EF4444' : '1px solid #EEDCD5',
+                      fontSize: '0.84rem'
+                    }}
+                  />
+                  {!email.trim() && (
+                    <div style={{ fontSize: '0.70rem', color: '#DC2626', fontWeight: 700, marginTop: '3px' }}>
+                      ⚠️ Correo electrónico obligatorio para la tienda
                     </div>
                   )}
                 </div>
