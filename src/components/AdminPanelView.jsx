@@ -3994,9 +3994,11 @@ service cloud.firestore {
                             tabIndex={0}
                             title="Haz clic para ver o editar todos los detalles de esta tienda"
                           >
-                            {/* Información básica del comercio */}
-                            <div className="admin-store-card-main-info">
-                              <StoreLogoBadge store={st} size={44} borderRadius="12px" />
+                            {/* FILA SUPERIOR: Nombre, Categoría, Ciudad + Botones de Acción */}
+                            <div className="admin-store-card-top-row">
+                              {/* Información básica del comercio */}
+                              <div className="admin-store-card-main-info">
+                                <StoreLogoBadge store={st} size={44} borderRadius="12px" />
                               <div style={{ minWidth: 0, flex: 1 }}>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                                   <span style={{ fontWeight: 800, color: 'var(--text-main)', fontSize: '0.95rem' }}>
@@ -4085,10 +4087,78 @@ service cloud.firestore {
                                     </span>
                                   )}
                                 </div>
+                                </div>
+                              </div>
+
+                              {/* Botones de acción rápida en la esquina superior derecha */}
+                              <div className="admin-store-card-actions" onClick={(e) => e.stopPropagation()}>
+                                {/* Botón rápido Enviar Push */}
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setActiveTab('PUSH_STORES');
+                                    setPushTargetScope('SPECIFIC');
+                                    setPushSelectedStoreId(st.id);
+                                  }}
+                                  className="btn"
+                                  style={{
+                                    padding: '6px 11px',
+                                    fontSize: '0.73rem',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '5px',
+                                    fontWeight: 800,
+                                    background: (st.hasMobileApp || st.fcmToken) ? '#ECFDF5' : '#FAF8F5',
+                                    color: (st.hasMobileApp || st.fcmToken) ? '#065F46' : 'var(--text-main)',
+                                    border: (st.hasMobileApp || st.fcmToken) ? '1px solid #A7F3D0' : '1px solid var(--border-subtle)',
+                                    borderRadius: '8px'
+                                  }}
+                                  title="Enviar notificación push inmediata a este comercio"
+                                >
+                                  <Send size={12} color="var(--c-primary)" />
+                                  <span>Push</span>
+                                </button>
+
+                                {/* Botón rápido Editar */}
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenEditStore(st)}
+                                  className="btn btn-secondary"
+                                  style={{ padding: '6px 11px', fontSize: '0.73rem', display: 'inline-flex', alignItems: 'center', gap: '4px', fontWeight: 700, borderRadius: '8px' }}
+                                  title="Editar datos del comercio"
+                                >
+                                  <Edit3 size={12} />
+                                  <span>Editar</span>
+                                </button>
+
+                                {/* Botón Toggle Desplegar */}
+                                <button
+                                  type="button"
+                                  onClick={() => toggleStoreExpand(st.id)}
+                                  style={{
+                                    background: isExpanded ? 'var(--c-primary)' : '#FAF8F5',
+                                    color: isExpanded ? '#FFFFFF' : 'var(--text-main)',
+                                    border: '1px solid var(--border-subtle)',
+                                    borderRadius: '8px',
+                                    padding: '6px 11px',
+                                    fontSize: '0.73rem',
+                                    fontWeight: 800,
+                                    cursor: 'pointer',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '4px',
+                                    transition: 'all 0.15s ease'
+                                  }}
+                                  title={isExpanded ? 'Ocultar detalles' : 'Desplegar todos los detalles de este comercio'}
+                                >
+                                  <span>{isExpanded ? 'Ocultar' : 'Detalles'}</span>
+                                  {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                                </button>
                               </div>
                             </div>
 
-                            {/* Badges de estado, plan y % retorno */}
+                            {/* FILA INFERIOR: Badges de estado, acceso, membresía y % retorno */}
                             <div className="admin-store-card-badges" onClick={(e) => e.stopPropagation()}>
                               {/* % Retorno en cashback */}
                               <span style={{
@@ -4202,69 +4272,6 @@ service cloud.firestore {
                                   <span>App POS Activa</span>
                                 </span>
                               )}
-
-                              {/* Botón rápido Enviar Push */}
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setActiveTab('PUSH_STORES');
-                                  setPushTargetScope('SPECIFIC');
-                                  setPushSelectedStoreId(st.id);
-                                }}
-                                className="btn"
-                                style={{
-                                  padding: '5px 10px',
-                                  fontSize: '0.72rem',
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '4px',
-                                  fontWeight: 800,
-                                  background: (st.hasMobileApp || st.fcmToken) ? '#ECFDF5' : '#FAF8F5',
-                                  color: (st.hasMobileApp || st.fcmToken) ? '#065F46' : 'var(--text-main)',
-                                  border: (st.hasMobileApp || st.fcmToken) ? '1px solid #A7F3D0' : '1px solid var(--border-subtle)'
-                                }}
-                                title="Enviar notificación push inmediata a este comercio"
-                              >
-                                <Send size={11} color="var(--c-primary)" />
-                                <span>Push</span>
-                              </button>
-
-                              {/* Botón rápido Editar */}
-                              <button
-                                type="button"
-                                onClick={() => handleOpenEditStore(st)}
-                                className="btn btn-secondary"
-                                style={{ padding: '5px 10px', fontSize: '0.72rem', display: 'inline-flex', alignItems: 'center', gap: '3px', fontWeight: 700 }}
-                                title="Editar datos del comercio"
-                              >
-                                <Edit3 size={12} />
-                                <span>Editar</span>
-                              </button>
-
-                              {/* Botón Toggle Desplegar */}
-                              <button
-                                type="button"
-                                onClick={() => toggleStoreExpand(st.id)}
-                                style={{
-                                  background: isExpanded ? 'var(--c-primary)' : '#FAF8F5',
-                                  color: isExpanded ? '#FFFFFF' : 'var(--text-main)',
-                                  border: '1px solid var(--border-subtle)',
-                                  borderRadius: '8px',
-                                  padding: '5px 10px',
-                                  fontSize: '0.72rem',
-                                  fontWeight: 800,
-                                  cursor: 'pointer',
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '4px',
-                                  transition: 'all 0.15s ease'
-                                }}
-                                title={isExpanded ? 'Ocultar detalles' : 'Desplegar todos los detalles de este comercio'}
-                              >
-                                <span>{isExpanded ? 'Ocultar' : 'Detalles'}</span>
-                                {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                              </button>
                             </div>
                           </div>
 

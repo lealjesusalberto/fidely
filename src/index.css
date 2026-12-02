@@ -646,13 +646,29 @@ h6,
 .admin-store-card-header {
   padding: 14px 18px;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
   cursor: pointer;
   background: #FFFFFF;
   transition: background-color 0.15s ease;
   user-select: none;
+}
+
+.admin-store-card-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.admin-store-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
 }
 
 .admin-store-card-header:hover {
@@ -668,15 +684,17 @@ h6,
   display: flex;
   align-items: center;
   gap: 14px;
-  min-width: 0;
+  min-width: 240px;
   flex: 1;
 }
 
 .admin-store-card-badges {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px dashed #EFEAE3;
 }
 
 .admin-store-card-body {
