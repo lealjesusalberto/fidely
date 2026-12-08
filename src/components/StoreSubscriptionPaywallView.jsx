@@ -564,20 +564,16 @@ export default function StoreSubscriptionPaywallView({
                   display: 'inline-block',
                   marginBottom: '4px'
                 }}>
-                  {isPaidActive
-                    ? '✓ Plan fidely PRO Activo'
-                    : isInTrial
-                      ? `🎁 Prueba Gratuita (${details.trialDaysRemaining} días restantes)`
-                      : details.trialMonths === 0
-                        ? 'Membresía Mensual Requerida'
-                        : `Prueba Finalizada (${details.trialMonths} ${details.trialMonths === 1 ? 'Mes' : 'Meses'})`}
+                  {details.isBlocked
+                    ? `⚠️ Tope de Corte Alcanzado ($${details.creditLimitUsd.toFixed(2)} USD)`
+                    : details.commissionOwedUsd > 0
+                      ? `📊 Saldo Abierto (${details.commissionPercent}% por Canje)`
+                      : `✓ Al Día • 0% Costo Fijo (${details.commissionPercent}% por Canje)`}
                 </span>
                 <h1 className="subpay-header-title">
-                  {isPaidActive
-                    ? 'Membresía Activa y Operativa'
-                    : isInTrial
-                      ? `Período Gratuito en Curso (${details.trialDaysRemaining} días)`
-                      : 'Membresía Mensual fidely PRO'}
+                  {details.isBlocked
+                    ? 'Liquidación de Comisiones Requerida'
+                    : 'Estado de Cuenta por Resultados'}
                 </h1>
               </div>
             </div>
@@ -593,20 +589,34 @@ export default function StoreSubscriptionPaywallView({
 
           {/* Cuerpo Informativo */}
           <div className="subpay-body">
-            <p style={{ fontSize: '0.90rem', color: '#475569', lineHeight: 1.55, margin: '0 0 18px 0' }}>
-              {isPaidActive
-                ? 'Tu comercio cuenta con acceso completo a todas las funciones de venta, sellos digitales, canje de premios y fidelización de clientes de fidely PRO.'
-                : isInTrial
-                  ? `Tu comercio está disfrutando del período de cortesía gratuita (${details.trialMonths} mes(es)). Todas las funciones del panel están desbloqueadas. Al culminar el período de prueba podrás renovar tu plan por solo $5/mes.`
-                  : 'Para disfrutar de todas las funciones operativas de fidely PRO (emitir sellos, canjear premios de clientes y registrar ventas en caja), adquiere tu membresía mensual básica de $5 USD al cambio oficial BCV.'}
+            <p style={{ fontSize: '0.90rem', color: '#475569', lineHeight: 1.55, margin: '0 0 16px 0' }}>
+              {details.isBlocked
+                ? `Tu comercio superó el límite de corte acumulado ($${details.creditLimitUsd.toFixed(2)} USD) por tarjetas llenas / canjes entregados. Liquida tu saldo acumulado por Pago Móvil para continuar operando.`
+                : `En Fidely no pagas membresía mensual fija. Operas gratis y solo se acumula un ${details.commissionPercent}% sobre las compras acumuladas cada vez que un cliente llena su tarjeta o canjea un premio.`}
             </p>
+
+            {/* Resumen de Resultados Generados */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '10px', marginBottom: '16px' }}>
+              <div style={{ background: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: '12px', padding: '12px 14px' }}>
+                <div style={{ fontSize: '0.68rem', fontWeight: 800, color: '#64748B', textTransform: 'uppercase' }}>Tarjetas Llenas / Canjes</div>
+                <div style={{ fontSize: '1.35rem', fontWeight: 900, color: '#1E293B', marginTop: '2px' }}>{details.completedCardsCount}</div>
+              </div>
+              <div style={{ background: '#F0FDF4', border: '1px solid #BBF7D0', borderRadius: '12px', padding: '12px 14px' }}>
+                <div style={{ fontSize: '0.68rem', fontWeight: 800, color: '#166534', textTransform: 'uppercase' }}>Ventas Generadas</div>
+                <div style={{ fontSize: '1.35rem', fontWeight: 900, color: '#15803D', marginTop: '2px' }}>${details.totalSalesGeneratedUsd.toFixed(2)}</div>
+              </div>
+              <div style={{ background: '#FFFBEB', border: '1px solid #FDE68A', borderRadius: '12px', padding: '12px 14px' }}>
+                <div style={{ fontSize: '0.68rem', fontWeight: 800, color: '#92400E', textTransform: 'uppercase' }}>Comisión ({details.commissionPercent}%)</div>
+                <div style={{ fontSize: '1.35rem', fontWeight: 900, color: '#B45309', marginTop: '2px' }}>${details.commissionOwedUsd.toFixed(2)}</div>
+              </div>
+            </div>
 
             {/* Tarjeta de Tarifa / Cotización a Tasa BCV */}
             <div className="subpay-price-box">
               <div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px', flexWrap: 'wrap' }}>
                   <span style={{ fontSize: '0.74rem', fontWeight: 800, color: 'var(--c-primary, #70092B)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                    Membresía Básica POS
+                    Saldo Acumulado a Liquidar
                   </span>
                   <span style={{
                     fontSize: '0.7rem',
@@ -623,17 +633,40 @@ export default function StoreSubscriptionPaywallView({
                   Bs. {details.formattedVes}
                 </div>
                 <div style={{ fontSize: '0.8rem', color: '#64748B', marginTop: '4px' }}>
-                  Equivalente exacto a <strong>${details.priceUsd.toFixed(2)} USD</strong> (Tasa Oficial BCV: {details.rate.toFixed(2)} Bs/USD)
+                  Equivalente exacto a <strong>${details.priceUsd.toFixed(2)} USD</strong> (Tope de corte: ${details.creditLimitUsd.toFixed(2)} USD • Tasa BCV: {details.rate.toFixed(2)} Bs/USD)
                 </div>
               </div>
 
               <div className="subpay-price-notice">
                 <div style={{ fontWeight: 800, color: '#0F172A', marginBottom: '2px' }}>
-                  ⚡ Reactivación Rápida
+                  ⚡ Liquidación por Pago Móvil
                 </div>
-                Realiza el Pago Móvil o transferencia en Bs. y envía la referencia abajo para verificar.
+                {details.commissionOwedUsd > 0
+                  ? 'Puedes liquidar tu saldo acumulado en cualquier momento o al alcanzar el tope de corte.'
+                  : 'No tienes saldo pendiente por pagar en este momento.'}
               </div>
             </div>
+
+            {details.commissionHistory && details.commissionHistory.length > 0 && (
+              <div style={{ background: '#FAF8F5', border: '1px solid #EDE2D5', borderRadius: '14px', padding: '14px 16px', marginBottom: '18px' }}>
+                <div style={{ fontSize: '0.78rem', fontWeight: 800, color: '#1E293B', marginBottom: '8px' }}>
+                  🧾 Últimos Canjes / Tarjetas Llenas Facturadas
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '150px', overflowY: 'auto' }}>
+                  {details.commissionHistory.slice(0, 8).map((item) => (
+                    <div key={item.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.75rem', background: '#FFFFFF', padding: '7px 10px', borderRadius: '8px', border: '1px solid #EFE4E0' }}>
+                      <div>
+                        <strong>{item.clientName}</strong> • {item.rewardTitle} ({item.stampsCount} sellos)
+                        <div style={{ fontSize: '0.68rem', color: '#64748B' }}>
+                          Consumo acumulado: ${Number(item.accumulatedSpendUsd || 0).toFixed(2)} • {item.commissionPercent}%
+                        </div>
+                      </div>
+                      <strong style={{ color: 'var(--c-primary)' }}>+${Number(item.commissionUsd || 0).toFixed(2)}</strong>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Datos para Pago Móvil */}
             <div style={{

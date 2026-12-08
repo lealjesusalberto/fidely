@@ -76,7 +76,8 @@ import StoreOnboardingModal from './StoreOnboardingModal';
 import StoreProfileModal from './StoreProfileModal';
 import StoreLogoBadge from './StoreLogoBadge';
 import StoreSubscriptionPaywallView from './StoreSubscriptionPaywallView';
-import { getStoreSubscriptionDetails, isStoreSubscriptionBlocked } from '../utils/subscriptionUtils';
+import AiSalesStrategistPanel from './AiSalesStrategistPanel';
+import { getStoreSubscriptionDetails, isStoreSubscriptionBlocked, calculateRedemptionCommission } from '../utils/subscriptionUtils';
 import { checkDuplicateClient } from '../utils/clientValidation';
 import { removeProduct, saveReward, saveClient, saveRedemption, saveMovement } from '../firebase/firestoreService';
 import { db, rtdb } from '../firebase/config';
@@ -1204,6 +1205,64 @@ export default function POSView({
     onNotify(`Solicitud de sello de ${req.clientName || 'cliente'} rechazada.`, 'warning');
   };
 
+  // Registrar comisión por tarjeta llena / canje completado (modelo 100% por resultados)
+  const recordRedemptionCommission = async ({ targetClient, stampsCost, rewardTitle }) => {
+    try {
+      const storeRef = currentStoreObj || safeStore;
+      if (!storeRef?.id) return;
+
+      const clientStorePurchases = (purchases || []).filter(
+        p => p.clientId === targetClient?.id &&
+          isMatchStore(p.storeId, storeRef.id, p.storeName, storeRef.name) &&
+          p.status === 'VALIDADA'
+      );
+
+      const { accumulatedSpendUsd, commissionPercent, commissionUsd } = calculateRedemptionCommission({
+        store: storeRef,
+        stampsCount: stampsCost,
+        config,
+        clientPurchases: clientStorePurchases
+      });
+
+      const prevOwed = parseFloat(storeRef.commissionOwedUsd || 0) || 0;
+      const nextOwed = parseFloat((prevOwed + commissionUsd).toFixed(2));
+      const prevSales = parseFloat(storeRef.totalSalesGeneratedUsd || 0) || 0;
+      const nextSales = parseFloat((prevSales + accumulatedSpendUsd).toFixed(2));
+      const nextCount = (parseInt(storeRef.completedCardsCount || 0, 10) || 0) + 1;
+      const creditLimit = config?.commissionCreditLimitUsd !== undefined
+        ? Math.max(0, parseFloat(config.commissionCreditLimitUsd) || 0)
+        : 15.0;
+
+      const entry = {
+        id: `COM-${Date.now().toString().slice(-6)}`,
+        date: new Date().toISOString(),
+        clientId: targetClient?.id || '',
+        clientName: targetClient?.name || 'Cliente',
+        rewardTitle: rewardTitle || 'Premio de Fidelidad',
+        stampsCount: stampsCost,
+        accumulatedSpendUsd,
+        commissionPercent,
+        commissionUsd
+      };
+
+      const updatedStoreObj = {
+        ...storeRef,
+        commissionOwedUsd: nextOwed,
+        totalSalesGeneratedUsd: nextSales,
+        completedCardsCount: nextCount,
+        commissionBlocked: !storeRef.subscriptionExempt && creditLimit > 0 && nextOwed >= creditLimit,
+        commissionHistory: [entry, ...(Array.isArray(storeRef.commissionHistory) ? storeRef.commissionHistory : [])].slice(0, 50)
+      };
+
+      await saveStore(updatedStoreObj);
+      if (setStores) {
+        setStores(prev => prev.map(s => s.id === updatedStoreObj.id ? updatedStoreObj : s));
+      }
+    } catch (err) {
+      console.warn('[POS] Error registrando comisión de canje:', err);
+    }
+  };
+
   // Approve stamp reward claim (Entrega de Premio en mostrador)
   const handleApproveStampRewardClaim = async (req) => {
     if (isSubscriptionBlocked) {
@@ -1286,6 +1345,13 @@ export default function POSView({
       r.id === req.id ? approvedRewardDoc : r
     );
     setRedemptions(updatedRedemptions);
+
+    // Registrar comisión por tarjeta llena / canje en el estado de cuenta de la tienda
+    recordRedemptionCommission({
+      targetClient,
+      stampsCost: cost,
+      rewardTitle: req.rewardTitle
+    });
 
     const newMovement = {
       id: `MOV-PREMIO-${Date.now().toString().slice(-4)}`,
@@ -1750,6 +1816,13 @@ export default function POSView({
     if (setMovements) {
       setMovements(prev => [newMovement, ...prev]);
     }
+
+    // Registrar comisión por tarjeta llena / canje en el estado de cuenta de la tienda
+    recordRedemptionCommission({
+      targetClient: identifiedClient,
+      stampsCost: cost,
+      rewardTitle: reward.title
+    });
 
     onNotify(`🎉 ¡Premio "${reward.title}" canjeado para ${identifiedClient.name}! Se debitaron ${cost} sellos (${nextStamps} sellos restantes).`, 'success');
   };
@@ -2716,12 +2789,15 @@ export default function POSView({
     // { id: 'PRODUCTS_CATALOG', label: 'Catálogo & Precios', icon: Package, desc: 'Productos, servicios e IVA', desktopOnly: true },
     { id: 'QR_DISPLAY', label: 'QR de Mostrador', icon: QrCode, desc: 'Display y cartel acrílico' },
     { id: 'SHIFT_SUMMARY', label: 'Cuadre de Turno', icon: BarChart3, desc: 'Facturación e historial', desktopOnly: true },
+    { id: 'AI_STRATEGIST', label: 'Estratega IA', icon: Sparkles, badge: 'IA', desc: 'Análisis y marketing DeepSeek' },
     {
       id: 'MEMBERSHIP',
-      label: 'Membresía fidely PRO',
+      label: 'Estado de Cuenta',
       icon: CreditCard,
-      badge: isSubscriptionBlocked ? 'Requerida' : null,
-      desc: 'Pago mensual y plan'
+      badge: isSubscriptionBlocked
+        ? 'Corte Requerido'
+        : (subscriptionDetails.commissionOwedUsd > 0 ? `$${subscriptionDetails.commissionOwedUsd.toFixed(2)}` : null),
+      desc: 'Comisiones por canjes y pagos'
     }
   ];
 
@@ -8627,6 +8703,18 @@ export default function POSView({
                 setActiveTab('CHECKOUT');
                 setIsMobilePosMode(true);
               }}
+            />
+          )}
+
+          {/* MODULE 8: ESTRATEGA DE VENTAS & MARKETING CON DEEPSEEK IA */}
+          {activeTab === 'AI_STRATEGIST' && (
+            <AiSalesStrategistPanel
+              store={safeStore}
+              purchases={safeStorePurchases}
+              products={products.filter(p => !p.storeId || p.storeId === safeStore.id)}
+              clients={clientsWithStoreCard}
+              redemptions={safeStoreRedemptions}
+              onNotify={onNotify}
             />
           )}
 

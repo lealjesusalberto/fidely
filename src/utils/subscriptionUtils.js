@@ -1,10 +1,52 @@
-// Utilidades para Gestión de Suscripciones y Período de Prueba (Configurable por el Administrador)
-// Regla: Las tiendas tienen N meses gratis según la configuración global (0 = sin prueba, 1 = 1 mes, 3 = 3 meses).
-// Al vencerse la prueba se bloquea el terminal POS y deben pagar $5 USD mensuales a tasa oficial BCV.
+// Utilidades para Gestión de Cobro por Resultados (% por Tarjeta Llena / Canje)
+// Regla: Sin membresía mensual fija. Las tiendas aprobadas operan gratis desde el día 1.
+// Fidely cobra un % configurable sobre el total de compras acumuladas en cada tarjeta llena / canje.
+// Al alcanzar el tope de corte acumulado (ej. $15 USD), la tienda liquida su saldo por Pago Móvil a tasa BCV.
 
-export const SUBSCRIPTION_PRICE_USD = 5.0; // $5 USD mensual por defecto
-export const TRIAL_MONTHS = 0; // 0 meses por defecto si no está configurado (Modo Pago Inmediato)
+export const SUBSCRIPTION_PRICE_USD = 5.0; // Fallback legacy
+export const DEFAULT_REDEMPTION_COMMISSION_PERCENT = 5.0; // 5% sobre compras acumuladas por tarjeta llena
+export const DEFAULT_CREDIT_LIMIT_USD = 15.0; // Tope acumulado antes de corte
+export const TRIAL_MONTHS = 0;
 export const TRIAL_DAYS = 0;
+
+/**
+ * Calcula la comisión que corresponde a Fidely cuando se completa una tarjeta / canje.
+ */
+export function calculateRedemptionCommission({
+  store = {},
+  stampsCount = 6,
+  config = {},
+  clientPurchases = []
+}) {
+  const safeStamps = Math.max(1, parseInt(stampsCount, 10) || parseInt(store?.stampsTarget, 10) || 6);
+  const commissionPercent = parseFloat(
+    store?.commissionPercent ?? config?.redemptionCommissionPercent ?? DEFAULT_REDEMPTION_COMMISSION_PERCENT
+  ) || DEFAULT_REDEMPTION_COMMISSION_PERCENT;
+
+  const minPerStamp = parseFloat(store?.minPurchaseUsd ?? store?.minPurchaseForStamp ?? 10) || 10;
+
+  // Si hay compras reales recientes registradas en caja para ese cliente, sumar hasta `safeStamps` compras;
+  // si solo sellaron por QR sin monto, usar el consumo mínimo garantizado por cada sello.
+  let accumulatedSpendUsd = 0;
+  if (Array.isArray(clientPurchases) && clientPurchases.length > 0) {
+    const recent = clientPurchases.slice(0, safeStamps);
+    const realSum = recent.reduce((sum, p) => sum + (parseFloat(p.netAmountUsd ?? p.amountUsd ?? 0) || 0), 0);
+    const missingStamps = Math.max(0, safeStamps - recent.length);
+    accumulatedSpendUsd = realSum + (missingStamps * minPerStamp);
+  } else {
+    accumulatedSpendUsd = safeStamps * minPerStamp;
+  }
+
+  accumulatedSpendUsd = parseFloat(Math.max(minPerStamp, accumulatedSpendUsd).toFixed(2));
+  const commissionUsd = parseFloat((accumulatedSpendUsd * (commissionPercent / 100)).toFixed(2));
+
+  return {
+    stampsCount: safeStamps,
+    accumulatedSpendUsd,
+    commissionPercent,
+    commissionUsd
+  };
+}
 
 /**
  * Normaliza cualquier formato de fecha (Firestore Timestamp, ISO string, epoch) a Date.
@@ -120,43 +162,44 @@ export function getStoreSubscriptionDetails(store, config = {}, dolarRateInfo = 
   // 3. Exención de Pago (Concedida manualmente por el Super Administrador)
   const isExempt = Boolean(store.subscriptionExempt);
 
-  // 4. Pago Activo de Suscripción
+  // 4. Modelo por Resultados (% por Tarjeta Llena / Canje)
+  const commissionPercent = parseFloat(
+    store.commissionPercent ?? config?.redemptionCommissionPercent ?? DEFAULT_REDEMPTION_COMMISSION_PERCENT
+  ) || DEFAULT_REDEMPTION_COMMISSION_PERCENT;
+  const creditLimitUsd = config?.commissionCreditLimitUsd !== undefined
+    ? Math.max(0, parseFloat(config.commissionCreditLimitUsd) || 0)
+    : DEFAULT_CREDIT_LIMIT_USD;
+
+  const commissionOwedUsd = parseFloat(Math.max(0, parseFloat(store.commissionOwedUsd || 0) || 0).toFixed(2));
+  const totalCommissionsPaidUsd = parseFloat(Math.max(0, parseFloat(store.totalCommissionsPaidUsd || 0) || 0).toFixed(2));
+  const totalSalesGeneratedUsd = parseFloat(Math.max(0, parseFloat(store.totalSalesGeneratedUsd || 0) || 0).toFixed(2));
+  const completedCardsCount = Math.max(0, parseInt(store.completedCardsCount || 0, 10) || 0);
+  const commissionHistory = Array.isArray(store.commissionHistory) ? store.commissionHistory : [];
+
   const paidUntilDate = parseDateSafe(store.subscriptionPaidUntil);
-  const isPaidActive = Boolean(
-    store.subscriptionStatus === 'ACTIVE' ||
-    (paidUntilDate && paidUntilDate.getTime() > now.getTime())
-  );
-
-  // 5. Período de Prueba en Curso (se respeta la fecha individual calculada/almacenada)
+  const isPaidActive = Boolean(!isExempt && commissionOwedUsd === 0);
   const msRemainingTrial = (trialEndsAtDate ? trialEndsAtDate.getTime() : createdAtDate.getTime()) - now.getTime();
-  const isInTrial = !isPaidActive && !isExempt && !isExplicitZeroTrial && (msRemainingTrial > 0);
-  const trialDaysRemaining = isInTrial
-    ? Math.max(0, Math.ceil(msRemainingTrial / (1000 * 60 * 60 * 24)))
-    : 0;
+  const isInTrial = false;
+  const trialDaysRemaining = 0;
 
-  // 6. Bloqueo de Dashboard / Acceso Operativo al Panel:
-  // La tienda tiene ACCESO TOTAL a operaciones del terminal si:
-  // - Está exenta (isExempt)
-  // - O tiene suscripción pagada activa (isPaidActive)
-  // - O está dentro de su período de prueba gratuito (isInTrial)
-  // Si ninguna de las 3 se cumple, está BLOQUEADA / REQUIERE PAGO ($5 BCV)
-  const isBlocked = !isExempt && !isPaidActive && !isInTrial;
+  // Bloqueo ÚNICAMENTE si excedió el tope de crédito acumulado sin liquidar (y no está exenta)
+  const isBlocked = !isExempt && creditLimitUsd > 0 && commissionOwedUsd >= creditLimitUsd;
   const hasAccess = !isBlocked;
 
-  // 7. Etiqueta de Estado
-  let statusLabel = 'BLOCKED';
+  let statusLabel = 'ACTIVE';
   if (isExempt) statusLabel = 'EXEMPT';
-  else if (isPaidActive) statusLabel = 'ACTIVE';
-  else if (isInTrial) statusLabel = 'TRIAL';
+  else if (isBlocked) statusLabel = 'CUTOFF_DUE';
+  else if (commissionOwedUsd > 0) statusLabel = 'OWED_OPEN';
 
-  // 8. Cálculo de Monto en Bolívares (VES) a Tasa Oficial BCV
+  // 8. Cálculo de Monto a Liquidar en Bolívares (VES) a Tasa Oficial BCV
   const rate = parseFloat(
     dolarRateInfo?.rate ||
     config?.vesExchangeRate ||
     884.75
   ) || 1;
 
-  const priceVes = priceUsd * rate;
+  const effectivePriceUsd = commissionOwedUsd;
+  const priceVes = effectivePriceUsd * rate;
   const formattedVes = new Intl.NumberFormat('es-VE', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2
@@ -177,11 +220,19 @@ export function getStoreSubscriptionDetails(store, config = {}, dolarRateInfo = 
     isBlocked,
     hasAccess,
     statusLabel,
-    priceUsd,
+    priceUsd: effectivePriceUsd,
     rate,
     priceVes,
     formattedVes,
-    pendingPayment
+    pendingPayment,
+    // Campos del nuevo modelo por resultados
+    commissionPercent,
+    creditLimitUsd,
+    commissionOwedUsd,
+    totalCommissionsPaidUsd,
+    totalSalesGeneratedUsd,
+    completedCardsCount,
+    commissionHistory
   };
 }
 

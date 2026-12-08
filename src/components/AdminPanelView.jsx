@@ -716,11 +716,18 @@ export default function AdminPanelView({
     const baseDate = (currentPaid && currentPaid.getTime() > now.getTime()) ? currentPaid : now;
     const newPaidUntil = new Date(baseDate.getTime() + (monthsToAdd * 30 * 24 * 60 * 60 * 1000));
 
+    const prevPaidTotal = parseFloat(targetStore.totalCommissionsPaidUsd || 0) || 0;
+    const paidAmount = parseFloat(payment.amountUsd || targetStore.commissionOwedUsd || 0) || 0;
+
     const updated = {
       ...targetStore,
       subscriptionPaidUntil: newPaidUntil.toISOString(),
       subscriptionStatus: 'ACTIVE',
       subscriptionExempt: false,
+      commissionOwedUsd: 0,
+      commissionBlocked: false,
+      totalCommissionsPaidUsd: parseFloat((prevPaidTotal + paidAmount).toFixed(2)),
+      lastCommissionSettlementAt: now.toISOString(),
       pendingSubscriptionPayment: null,
       updatedAt: now.toISOString()
     };
@@ -1899,7 +1906,9 @@ service cloud.firestore {
         unlimitedRecipientsPerPush: Boolean(configForm.unlimitedRecipientsPerPush),
         allowPushResend: configForm.allowPushResend !== false,
         pushResendCooldownHours: parseInt(configForm.pushResendCooldownHours, 10) || 24,
-        // Membresía POS & Período de Prueba de Tiendas
+        // Modelo por Resultados (% por Tarjeta Llena / Canje)
+        redemptionCommissionPercent: parseFloat(configForm.redemptionCommissionPercent) >= 0 ? parseFloat(configForm.redemptionCommissionPercent) : 5.0,
+        commissionCreditLimitUsd: parseFloat(configForm.commissionCreditLimitUsd) >= 0 ? parseFloat(configForm.commissionCreditLimitUsd) : 15.0,
         storeTrialMonths: configForm.storeTrialMonths !== undefined ? Math.max(0, parseInt(configForm.storeTrialMonths, 10) || 0) : 0,
         subscriptionPriceUsd: parseFloat(configForm.subscriptionPriceUsd) >= 0 ? parseFloat(configForm.subscriptionPriceUsd) : 5.0,
         subscriptionPagoMovilBank: configForm.subscriptionPagoMovilBank || 'Banco de Venezuela (0102)',
@@ -4227,30 +4236,38 @@ service cloud.firestore {
                                 </span>
                               )}
 
-                              {/* Estado Detallado de Membresía / Tiempo de Prueba */}
+                              {/* Estado de Liquidación por Resultados (% por Canjes / Tarjetas Llenas) */}
                               {sub.isExempt ? (
-                                <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#1E40AF', background: '#DBEAFE', padding: '3px 8px', borderRadius: '6px', border: '1px solid #BFDBFE' }} title="Exenta de pago por cortesía del Administrador">
+                                <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#1E40AF', background: '#DBEAFE', padding: '3px 8px', borderRadius: '6px', border: '1px solid #BFDBFE' }} title="Exenta de comisiones por cortesía del Administrador">
                                   🛡️ Cortesía Exenta
-                                </span>
-                              ) : sub.isPaidActive ? (
-                                <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#15803D', background: '#DCFCE7', padding: '3px 8px', borderRadius: '6px', border: '1px solid #BBF7D0' }} title={`Membresía pagada hasta el ${sub.paidUntil ? sub.paidUntil.toLocaleDateString('es-VE') : 'activo'}`}>
-                                  ⭐ Pagada (hasta {sub.paidUntil ? sub.paidUntil.toLocaleDateString('es-VE') : 'activo'})
                                 </span>
                               ) : st.pendingSubscriptionPayment ? (
                                 <span 
                                   onClick={(e) => { e.stopPropagation(); setSubscriptionStore(st); }}
                                   style={{ fontSize: '0.68rem', fontWeight: 800, color: '#B45309', background: '#FEF3C7', padding: '3px 8px', borderRadius: '6px', border: '1px solid #FCD34D', cursor: 'pointer' }} 
-                                  title="Pago de membresía reportado. Clic para revisar y aprobar"
+                                  title="Pago de comisiones reportado. Clic para revisar y aprobar"
                                 >
                                   ⏳ Pago en Revisión
                                 </span>
-                              ) : sub.isInTrial ? (
-                                <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#92400E', background: '#FEF3C7', padding: '3px 8px', borderRadius: '6px', border: '1px solid #FDE68A' }} title={`Período de prueba activo. Vence el ${sub.trialEndsAt ? sub.trialEndsAt.toLocaleDateString('es-VE') : 'N/A'}`}>
-                                  🎁 Prueba ({sub.trialDaysRemaining}d restantes)
+                              ) : sub.isBlocked ? (
+                                <span
+                                  onClick={(e) => { e.stopPropagation(); setSubscriptionStore(st); }}
+                                  style={{ fontSize: '0.68rem', fontWeight: 800, color: '#991B1B', background: '#FEE2E2', padding: '3px 8px', borderRadius: '6px', border: '1px solid #FECDD3', cursor: 'pointer' }}
+                                  title="Superó el tope de corte acumulado sin liquidar"
+                                >
+                                  🔒 Corte Pendiente (${sub.commissionOwedUsd.toFixed(2)})
+                                </span>
+                              ) : sub.commissionOwedUsd > 0 ? (
+                                <span
+                                  onClick={(e) => { e.stopPropagation(); setSubscriptionStore(st); }}
+                                  style={{ fontSize: '0.68rem', fontWeight: 800, color: '#92400E', background: '#FEF3C7', padding: '3px 8px', borderRadius: '6px', border: '1px solid #FDE68A', cursor: 'pointer' }}
+                                  title={`Acumulado por ${sub.completedCardsCount} tarjetas llenas / canjes (Tope: $${sub.creditLimitUsd.toFixed(2)})`}
+                                >
+                                  📊 Por liquidar: ${sub.commissionOwedUsd.toFixed(2)} ({sub.completedCardsCount} canjes)
                                 </span>
                               ) : (
-                                <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#991B1B', background: '#FEE2E2', padding: '3px 8px', borderRadius: '6px', border: '1px solid #FECDD3' }} title="No tiene prueba válida ni membresía pagada. Debe cancelar $5 BCV para desbloquear su POS">
-                                  🔒 Pago Requerido ($5)
+                                <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#15803D', background: '#DCFCE7', padding: '3px 8px', borderRadius: '6px', border: '1px solid #BBF7D0' }} title="Sin comisiones pendientes por liquidar">
+                                  ✅ $0.00 Al día ({sub.commissionPercent}%/canje)
                                 </span>
                               )}
 
@@ -6293,28 +6310,52 @@ service cloud.firestore {
                 </div>
               </div>
 
-              {/* 2. Precio de Membresía USD y Tasa BCV */}
+              {/* 2. Comisión por Tarjeta Llena / Canje y Tope de Corte */}
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))', gap: '14px', marginBottom: '14px' }}>
                 <div style={{ background: '#FFFFFF', padding: '14px', borderRadius: '12px', border: '1px solid var(--border-subtle)' }}>
                   <label className="form-label" style={{ fontWeight: 800, display: 'flex', justifyContent: 'space-between' }}>
-                    <span>Precio Mensual de Membresía</span>
-                    <span style={{ color: '#16A34A', fontSize: '0.76rem' }}>USD a Tasa BCV</span>
+                    <span>% Comisión por Tarjeta Llena / Canje</span>
+                    <span style={{ color: '#16A34A', fontSize: '0.76rem' }}>Por Resultados</span>
+                  </label>
+                  <div style={{ position: 'relative', marginTop: '6px' }}>
+                    <input
+                      type="number"
+                      step="0.5"
+                      min="0"
+                      max="50"
+                      className="form-input"
+                      style={{ paddingRight: '32px', fontWeight: 800, fontSize: '1rem' }}
+                      value={configForm.redemptionCommissionPercent ?? 5.0}
+                      onChange={(e) => setConfigForm(prev => ({ ...prev, redemptionCommissionPercent: e.target.value }))}
+                      required
+                    />
+                    <span style={{ position: 'absolute', right: '12px', top: '50%', transform: 'translateY(-50%)', fontWeight: 800, color: 'var(--text-muted)' }}>%</span>
+                  </div>
+                  <div style={{ marginTop: '8px', fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                    Porcentaje cobrado sobre las compras acumuladas de cada tarjeta completada.
+                  </div>
+                </div>
+
+                <div style={{ background: '#FFFFFF', padding: '14px', borderRadius: '12px', border: '1px solid var(--border-subtle)' }}>
+                  <label className="form-label" style={{ fontWeight: 800, display: 'flex', justifyContent: 'space-between' }}>
+                    <span>Tope de Corte Acumulado (USD)</span>
+                    <span style={{ color: '#D97706', fontSize: '0.74rem' }}>0 = Sin bloqueo</span>
                   </label>
                   <div style={{ position: 'relative', marginTop: '6px' }}>
                     <span style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', fontWeight: 800, color: 'var(--text-muted)' }}>$</span>
                     <input
                       type="number"
-                      step="0.5"
+                      step="1"
                       min="0"
                       className="form-input"
                       style={{ paddingLeft: '28px', fontWeight: 800, fontSize: '1rem' }}
-                      value={configForm.subscriptionPriceUsd ?? 5.0}
-                      onChange={(e) => setConfigForm(prev => ({ ...prev, subscriptionPriceUsd: e.target.value }))}
+                      value={configForm.commissionCreditLimitUsd ?? 15.0}
+                      onChange={(e) => setConfigForm(prev => ({ ...prev, commissionCreditLimitUsd: e.target.value }))}
                       required
                     />
                   </div>
                   <div style={{ marginTop: '8px', fontSize: '0.74rem', color: 'var(--text-muted)' }}>
-                    Equivalente estimado: <strong style={{ color: 'var(--text-main)' }}>Bs. {((parseFloat(configForm.subscriptionPriceUsd) || 5.0) * (parseFloat(configForm.vesExchangeRate) || (config && config.vesExchangeRate) || 1)).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong> al cambio oficial.
+                    Saldo acumulado a partir del cual se pide liquidar por Pago Móvil (Bs. {((parseFloat(configForm.commissionCreditLimitUsd) || 15.0) * (parseFloat(configForm.vesExchangeRate) || (config && config.vesExchangeRate) || 1)).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}).
                   </div>
                 </div>
 

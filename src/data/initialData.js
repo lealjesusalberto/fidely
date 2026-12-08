@@ -17,9 +17,12 @@ export const DEFAULT_CONFIG = {
   pointsValidityMonths: 12, // RN-09
   vesExchangeRate: 884.75, // RN-04: Tasa de cambio oficial USD/VES (DolarApi BCV)
   allowPartialReturns: true,
-  // Membresías de Tiendas & Período de Prueba
-  storeTrialMonths: 0, // Meses de prueba gratis (configurable por el admin: 0 = sin prueba / pago inmediato, 1 = 1 mes, etc.)
-  subscriptionPriceUsd: 5.0, // $5 USD mensual a tasa oficial BCV
+  // Modelo por Resultados (% sobre compras acumuladas por cada tarjeta llena / canje)
+  billingMode: 'COMMISSION_PER_REDEMPTION',
+  redemptionCommissionPercent: 5.0, // % que cobra Fidely sobre el consumo acumulado de la tarjeta llena
+  commissionCreditLimitUsd: 15.0, // Tope acumulado antes de requerir liquidación (0 = sin bloqueo automático)
+  storeTrialMonths: 0,
+  subscriptionPriceUsd: 5.0,
   subscriptionPagoMovilBank: 'Banco de Venezuela (0102)',
   subscriptionPagoMovilPhone: '04242098250',
   subscriptionPagoMovilId: '20528300',
