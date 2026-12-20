@@ -7,18 +7,42 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    // Verifica si el usuario autenticado está registrado en la colección /admins
+    function isAdmin() {
+      return isAuthenticated() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (request.auth.token.email != null &&
+         exists(/databases/$(database)/documents/admins/$(request.auth.token.email.lower())))
+      );
+    }
+
+    // Verifica que los campos bloqueados de consumo mínimo no hayan sido alterados
+    function minPurchaseFieldsUnchanged() {
+      return request.resource.data.get('minPurchaseForStamp', null) == resource.data.get('minPurchaseForStamp', null)
+          && request.resource.data.get('minPurchaseUsd', null) == resource.data.get('minPurchaseUsd', null)
+          && request.resource.data.get('minPurchaseLocked', false) == resource.data.get('minPurchaseLocked', false)
+          && request.resource.data.get('minPurchaseUpdatedAt', null) == resource.data.get('minPurchaseUpdatedAt', null);
+    }
+
     // 1. Configuración Global (tasa de cambio oficial BCV, reglas comerciales)
     // Lectura pública para que visitantes y cajas vean la cotización del día
-    // Modificación restringida a usuarios autenticados
+    // Modificación restringida exclusivamente a administradores
     match /config/{docId} {
       allow read: if true;
-      allow write: if isAuthenticated();
+      allow write: if isAdmin();
     }
 
     // 2. Tiendas y Sucursales
     // Lectura y registro para directorios, mostradores y terminales POS
+    // Una vez bloqueado minPurchaseLocked == true, solo un administrador puede cambiar el consumo mínimo
     match /stores/{storeId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create: if true;
+      allow update: if isAdmin() || (
+        resource.data.get('minPurchaseLocked', false) == false ||
+        minPurchaseFieldsUnchanged()
+      );
+      allow delete: if isAdmin();
     }
 
     // 3. Catálogo de Recompensas
@@ -57,7 +81,7 @@ service cloud.firestore {
     // 8. Administradores del Sistema (Colección de roles de gestión)
     match /admins/{adminId} {
       allow read: if true;
-      allow write: if isAuthenticated();
+      allow write: if isAdmin();
     }
 
     // 9. Cuentas Revocadas y Eliminadas
@@ -98,6 +122,11 @@ service cloud.firestore {
     // 14. Comunicados de Administración a Comercios (Web y App)
     match /admin_store_announcements/{announcementId} {
       allow read, write: if true;
+    }
+
+    // 15. Gastos Operativos del Administrador
+    match /adminExpenses/{expenseId} {
+      allow read, write: if isAuthenticated();
     }
   }
 }

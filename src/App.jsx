@@ -255,8 +255,10 @@ export default function App() {
           } catch (e) { }
           return updated;
         });
-        // Sincronizar solo la tasa en Cloud Firestore para no sobrescribir otras reglas comerciales
-        saveConfig({ vesExchangeRate: res.rate });
+        // Sincronizar solo la tasa en Cloud Firestore si la sesión actual es ADMIN
+        if (currentUser?.role === 'ADMIN') {
+          saveConfig({ vesExchangeRate: res.rate });
+        }
         if (showNotification) {
           handleNotify(`Tasa oficial actualizada: 1 USD = ${res.rate.toFixed(2)} VES (${res.source || 'BCV'})`, 'success');
         }
