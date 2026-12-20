@@ -4598,6 +4598,35 @@ service cloud.firestore {
                                   <span>App POS Activa</span>
                                 </span>
                               )}
+
+                              {/* Monto de consumo mínimo por sello configurado por la tienda */}
+                              {(() => {
+                                const hasCustomMin = st.minPurchaseForStamp !== undefined && st.minPurchaseForStamp !== null && st.minPurchaseForStamp !== ''
+                                  || (st.minPurchaseUsd !== undefined && st.minPurchaseUsd !== null && st.minPurchaseUsd !== '');
+                                const minVal = parseFloat(st.minPurchaseForStamp ?? st.minPurchaseUsd ?? config?.minPurchaseUsd ?? 5);
+                                const safeMin = !Number.isNaN(minVal) && minVal >= 0 ? minVal : 5;
+                                return (
+                                  <span
+                                    style={{
+                                      fontSize: '0.68rem',
+                                      fontWeight: 800,
+                                      color: '#4338CA',
+                                      background: '#EEF2FF',
+                                      padding: '3px 8px',
+                                      borderRadius: '6px',
+                                      border: '1px solid #C7D2FE',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '4px'
+                                    }}
+                                    title={hasCustomMin
+                                      ? 'Consumo mínimo por sello configurado por esta tienda'
+                                      : 'Consumo mínimo por sello (valor base de plataforma, la tienda aún no lo ha personalizado)'}
+                                  >
+                                    💵 Consumo mín.: US${safeMin.toFixed(2)}{!hasCustomMin ? ' (Base)' : ''}
+                                  </span>
+                                );
+                              })()}
                             </div>
                           </div>
 
