@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import { 
   Printer, 
   X, 
@@ -14,6 +14,8 @@ import {
 import QRCodeDisplay from './QRCodeDisplay';
 import StoreLogoBadge from './StoreLogoBadge';
 
+const APP_PLAY_STORE_URL = 'https://play.google.com/store/apps/details?id=com.conecta2.services_app&pcampaignid=web_share';
+
 export default function StoreQrPrintStand({
   store,
   config,
@@ -21,11 +23,13 @@ export default function StoreQrPrintStand({
   isModal = false
 }) {
   const standRef = useRef(null);
+  const [standMode, setStandMode] = useState('COUNTER'); // 'COUNTER' | 'APP_DOWNLOAD'
 
   if (!store) return null;
 
+  const isAppDownload = standMode === 'APP_DOWNLOAD';
   const originUrl = typeof window !== 'undefined' ? window.location.origin : 'https://fidelyclub.net';
-  const qrUrl = `${originUrl}/?store=${store.id}&action=redeem`;
+  const qrUrl = isAppDownload ? APP_PLAY_STORE_URL : `${originUrl}/?store=${store.id}&action=redeem`;
 
   const handlePrint = () => {
     if (!standRef.current) {
@@ -44,7 +48,7 @@ export default function StoreQrPrintStand({
         <head>
           <meta charset="UTF-8">
           <base href="${originUrl}/">
-          <title>Cartel QR de Mostrador - ${store.name}</title>
+          <title>${isAppDownload ? 'Cartel QR Descargar App - Google Play' : `Cartel QR de Mostrador - ${store.name}`}</title>
           <link rel="preconnect" href="https://fonts.googleapis.com">
           <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
           <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800;900&display=swap" rel="stylesheet">
@@ -135,11 +139,60 @@ export default function StoreQrPrintStand({
 
   const handleCopy = () => {
     navigator.clipboard.writeText(qrUrl);
-    alert('¡Enlace de mostrador copiado al portapapeles!');
+    alert(isAppDownload ? '¡Enlace de descarga de la App copiado al portapapeles!' : '¡Enlace de mostrador copiado al portapapeles!');
   };
 
   const content = (
     <div className="store-qr-stand-wrapper" style={{ width: '100%', maxWidth: '520px', margin: '0 auto' }}>
+      {/* Selector de tipo de cartel QR (Oculto al Imprimir) */}
+      <div className="no-print" style={{
+        display: 'grid',
+        gridTemplateColumns: '1fr 1fr',
+        gap: '8px',
+        marginBottom: '10px',
+        padding: '5px',
+        background: '#F3ECE7',
+        borderRadius: '14px',
+        border: '1px solid var(--border-subtle)'
+      }}>
+        <button
+          type="button"
+          onClick={() => setStandMode('COUNTER')}
+          style={{
+            padding: '9px 12px',
+            borderRadius: '10px',
+            border: 'none',
+            cursor: 'pointer',
+            fontWeight: 800,
+            fontSize: '0.78rem',
+            background: !isAppDownload ? 'linear-gradient(135deg, #70092B 0%, #9C382A 100%)' : 'transparent',
+            color: !isAppDownload ? '#FFFFFF' : '#57534E',
+            boxShadow: !isAppDownload ? '0 2px 8px rgba(112, 9, 43, 0.25)' : 'none',
+            transition: 'all 0.15s ease'
+          }}
+        >
+          🏪 QR de Mostrador (Tu Tienda)
+        </button>
+        <button
+          type="button"
+          onClick={() => setStandMode('APP_DOWNLOAD')}
+          style={{
+            padding: '9px 12px',
+            borderRadius: '10px',
+            border: 'none',
+            cursor: 'pointer',
+            fontWeight: 800,
+            fontSize: '0.78rem',
+            background: isAppDownload ? 'linear-gradient(135deg, #70092B 0%, #9C382A 100%)' : 'transparent',
+            color: isAppDownload ? '#FFFFFF' : '#57534E',
+            boxShadow: isAppDownload ? '0 2px 8px rgba(112, 9, 43, 0.25)' : 'none',
+            transition: 'all 0.15s ease'
+          }}
+        >
+          📲 QR Descargar App (Google Play)
+        </button>
+      </div>
+
       {/* Botones de control en pantalla (Ocultos al Imprimir) */}
       <div className="no-print" style={{
         display: 'flex',
@@ -156,7 +209,7 @@ export default function StoreQrPrintStand({
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           <Printer size={16} color="var(--c-primary)" />
           <span style={{ fontSize: '0.82rem', fontWeight: 800, color: 'var(--text-main)' }}>
-            Hablador / Cartel QR para Mostrador
+            {isAppDownload ? 'Cartel QR Universal — Descargar App' : 'Hablador / Cartel QR para Mostrador'}
           </span>
         </div>
 
@@ -249,7 +302,7 @@ export default function StoreQrPrintStand({
               marginBottom: '8px'
             }}>
               <Sparkles size={12} color="#FDE047" />
-              <span>Red Oficial fidely CLUB</span>
+              <span>{isAppDownload ? 'App Oficial • Google Play' : 'Red Oficial fidely CLUB'}</span>
             </div>
 
             <h1 style={{
@@ -259,7 +312,7 @@ export default function StoreQrPrintStand({
               letterSpacing: '-0.02em',
               lineHeight: 1.2
             }}>
-              ¡GANA PREMIOS AQUÍ!
+              {isAppDownload ? '¡DESCARGA LA APP!' : '¡GANA PREMIOS AQUÍ!'}
             </h1>
             <p style={{
               margin: 0,
@@ -269,7 +322,9 @@ export default function StoreQrPrintStand({
               letterSpacing: '0.01em',
               lineHeight: 1.3
             }}>
-              Escanea en caja y acumula tus sellos digitales en cada visita
+              {isAppDownload
+                ? 'Escanea con tu cámara e instala la app gratis en Android'
+                : 'Escanea en caja y acumula tus sellos digitales en cada visita'}
             </p>
           </div>
 
@@ -294,7 +349,7 @@ export default function StoreQrPrintStand({
               whiteSpace: 'nowrap',
               zIndex: 2
             }}>
-              ¡Pide tu sello! 📲
+              {isAppDownload ? '¡Descárgala ya! 📱' : '¡Pide tu sello! 📲'}
             </div>
             <img
               src="/fidely_mascot.png"
@@ -335,7 +390,7 @@ export default function StoreQrPrintStand({
             marginTop: '8px',
             letterSpacing: '-0.01em'
           }}>
-            {store.name}
+            {isAppDownload ? 'fidely CLUB • Conecta2' : store.name}
           </div>
 
           {/* Categoría y Ubicación */}
@@ -359,11 +414,11 @@ export default function StoreQrPrintStand({
               fontWeight: 800,
               border: '1px solid #EADCDA'
             }}>
-              <Tag size={11} color="#70092B" />
-              <span>{store.category || 'Comercio Aliado'}</span>
+              {isAppDownload ? <Smartphone size={11} color="#70092B" /> : <Tag size={11} color="#70092B" />}
+              <span>{isAppDownload ? 'Disponible en Google Play Store' : (store.category || 'Comercio Aliado')}</span>
             </span>
 
-            {store.city && (
+            {!isAppDownload && store.city && (
               <span style={{
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -411,7 +466,7 @@ export default function StoreQrPrintStand({
               color: '#70092B',
               letterSpacing: '0.08em'
             }}>
-              ESCANEAME EN CAJA
+              {isAppDownload ? 'ESCANEA PARA DESCARGAR' : 'ESCANEAME EN CAJA'}
             </div>
             <div style={{
               fontSize: '0.64rem',
@@ -419,7 +474,7 @@ export default function StoreQrPrintStand({
               color: '#A8A29E',
               fontFamily: 'monospace'
             }}>
-              ID: {store.id}
+              {isAppDownload ? 'Google Play • Android' : `ID: ${store.id}`}
             </div>
           </div>
         </div>
@@ -455,19 +510,19 @@ export default function StoreQrPrintStand({
               <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
                 <span style={{ fontSize: '1.1rem', marginBottom: '2px' }}>📷</span>
                 <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#1C1917' }}>1. Abre tu cámara</span>
-                <span style={{ fontSize: '0.60rem', color: '#78716C' }}>O app de WhatsApp</span>
+                <span style={{ fontSize: '0.60rem', color: '#78716C' }}>{isAppDownload ? 'En tu teléfono' : 'O app de WhatsApp'}</span>
               </div>
 
               <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
                 <span style={{ fontSize: '1.1rem', marginBottom: '2px' }}>⚡</span>
                 <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#1C1917' }}>2. Escanea el QR</span>
-                <span style={{ fontSize: '0.60rem', color: '#78716C' }}>Carga al instante</span>
+                <span style={{ fontSize: '0.60rem', color: '#78716C' }}>{isAppDownload ? 'Abre Google Play' : 'Carga al instante'}</span>
               </div>
 
               <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
                 <span style={{ fontSize: '1.1rem', marginBottom: '2px' }}>🎁</span>
-                <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#1C1917' }}>3. Acumula & Gana</span>
-                <span style={{ fontSize: '0.60rem', color: '#78716C' }}>Premios en este local</span>
+                <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#1C1917' }}>{isAppDownload ? '3. Instala la App' : '3. Acumula & Gana'}</span>
+                <span style={{ fontSize: '0.60rem', color: '#78716C' }}>{isAppDownload ? 'Y únete al club' : 'Premios en este local'}</span>
               </div>
             </div>
           </div>
@@ -486,7 +541,9 @@ export default function StoreQrPrintStand({
             fidelyclub.net
           </div>
           <div style={{ fontSize: '0.60rem', marginTop: '3px', color: '#A8A29E' }}>
-            * No requiere descargar aplicaciones pesadas. Funciona directo en el navegador web del cliente.
+            {isAppDownload
+              ? '* Código QR universal para descargar la aplicación oficial desde Google Play.'
+              : '* No requiere descargar aplicaciones pesadas. Funciona directo en el navegador web del cliente.'}
           </div>
         </div>
       </div>
