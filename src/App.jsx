@@ -7,7 +7,8 @@ import AdminPanelView from './components/AdminPanelView';
 import LoginView from './components/LoginView';
 import PendingVerificationView from './components/PendingVerificationView';
 import StoreSubscriptionPaywallView from './components/StoreSubscriptionPaywallView';
-import { isStoreSubscriptionBlocked } from './utils/subscriptionUtils';
+import { isStoreSubscriptionBlocked, MAX_STAMPS_PER_CARD, WELCOME_GIFT_STAMPS, DEFAULT_CATEGORY_COMMISSION_RATES } from './utils/subscriptionUtils';
+import { findReferrerByCode, canReferInStore } from './utils/referralUtils';
 import ErrorBoundary from './components/ErrorBoundary';
 import NotificationToast from './components/NotificationToast';
 import FirebaseSyncModal from './components/FirebaseSyncModal';
@@ -198,11 +199,20 @@ export default function App() {
         return 'LOGIN';
       }
       const params = new URLSearchParams(window.location.search);
-      if (params.get('join') || params.get('store')) {
+      const refParam = params.get('ref') || params.get('referido');
+      if (refParam && refParam.trim()) {
+        try { localStorage.setItem('fidely_pending_ref', refParam.trim().toUpperCase()); } catch (_) {}
+      }
+      if (params.get('join') || params.get('store') || refParam) {
         if (currentUser?.role === 'CLIENT') {
           return 'CLIENT';
         }
         return 'LOGIN';
+      }
+      const loginParam = (params.get('login') || params.get('acceso') || params.get('tab') || params.get('mode') || '').toLowerCase();
+      const path = (window.location.pathname || '').toLowerCase();
+      if (['1', 'true', 'login', 'tienda', 'pos', 'demo'].includes(loginParam) || path.includes('/login') || path.includes('/acceso')) {
+        return currentUser ? currentUser.role : 'LOGIN';
       }
     } catch (e) { }
     return currentUser ? currentUser.role : 'LANDING';
@@ -243,10 +253,10 @@ export default function App() {
           try {
             localStorage.setItem('fidely_config', JSON.stringify(updated));
           } catch (e) { }
-          // Sincronizar en Cloud Firestore para mantener la misma tasa en todos los terminales
-          saveConfig(updated);
           return updated;
         });
+        // Sincronizar solo la tasa en Cloud Firestore para no sobrescribir otras reglas comerciales
+        saveConfig({ vesExchangeRate: res.rate });
         if (showNotification) {
           handleNotify(`Tasa oficial actualizada: 1 USD = ${res.rate.toFixed(2)} VES (${res.source || 'BCV'})`, 'success');
         }
@@ -368,26 +378,48 @@ export default function App() {
           if (currentUser?.role === 'CLIENT' && currentUser?.client) {
             const currentCards = currentUser.client.loyaltyCards || [];
             const hasCard = currentCards.some(c => c.storeId === found.id);
-            if (!hasCard) {
+            const refCode = params.get('ref') || params.get('referido');
+            const alreadyRefForStore = Boolean(currentUser.client.referredByByStore?.[found.id]);
+            const referrer = refCode && !alreadyRefForStore
+              ? findReferrerByCode(clients, refCode)
+              : null;
+            const validReferrer = referrer && referrer.id !== currentUser.client.id && canReferInStore(referrer, found.id) ? referrer : null;
+
+            if (!hasCard || validReferrer) {
               const newCard = {
                 storeId: found.id,
                 storeName: found.name,
                 logo: found.logo || '',
                 cardColor: found.cardColor || '#9C382A',
                 cardGradient: found.cardGradient || '',
-                currentStamps: 0,
-                stampsTarget: Number(found.stampsTarget || 6),
+                currentStamps: WELCOME_GIFT_STAMPS,
+                stampsTarget: Math.min(MAX_STAMPS_PER_CARD, Number(found.stampsTarget || 6)),
                 rewardTitle: found.rewardTitle || 'Premio de Fidelidad',
                 stampRewards: found.stampRewards || [],
                 stampsHistory: []
               };
               const updatedClient = {
                 ...currentUser.client,
-                loyaltyCards: [newCard, ...currentCards]
+                ...(validReferrer ? {
+                  referredByByStore: {
+                    ...(currentUser.client.referredByByStore || {}),
+                    [found.id]: {
+                      referrerClientId: validReferrer.id,
+                      referralCode: refCode.trim().toUpperCase(),
+                      rewarded: false
+                    }
+                  },
+                  referredByCode: refCode.trim().toUpperCase(),
+                  referredByClientId: validReferrer.id,
+                  referredByStoreId: found.id
+                } : {}),
+                loyaltyCards: hasCard ? currentCards : [newCard, ...currentCards]
               };
               saveClient(updatedClient);
               setCurrentUser(prev => ({ ...prev, client: updatedClient }));
-              handleNotify(`¡Tarjeta de ${found.name} agregada a tu billetera!`, 'success');
+              if (!hasCard) {
+                handleNotify(`¡Tarjeta de ${found.name} agregada a tu billetera!`, 'success');
+              }
             }
           }
         }
@@ -407,7 +439,7 @@ export default function App() {
             ? { ...remoteConfig, subscriptionPagoMovilId: '20528300' }
             : remoteConfig;
           if (needsIdMigration) {
-            saveConfig(normalizedRemote).catch(() => {});
+            saveConfig(normalizedRemote).catch(() => { });
           }
           setConfig(prev => {
             const remoteRate = normalizedRemote.vesExchangeRate;
@@ -416,6 +448,10 @@ export default function App() {
               : prev.vesExchangeRate;
             return {
               ...normalizedRemote,
+              categoryCommissionRates: {
+                ...DEFAULT_CATEGORY_COMMISSION_RATES,
+                ...(normalizedRemote.categoryCommissionRates || {})
+              },
               vesExchangeRate: rateToUse
             };
           });
@@ -707,9 +743,6 @@ export default function App() {
   const handleSetConfig = (newValOrFn) => {
     setConfig(prev => {
       const next = typeof newValOrFn === 'function' ? newValOrFn(prev) : newValOrFn;
-      if (JSON.stringify(prev) !== JSON.stringify(next)) {
-        saveConfig(next);
-      }
       return next;
     });
   };
@@ -917,9 +950,9 @@ export default function App() {
             <AllianceFloatingBanner />
           )}
 
-          {/* 3. CLIENT PORTAL (Guard with Pending Verification) */}
+          {/* 3. CLIENT PORTAL (Clients enter immediately unless explicitly RECHAZADO) */}
           {currentRole === 'CLIENT' && (
-            selectedClient?.status === 'PENDIENTE' || selectedClient?.status === 'RECHAZADO' ? (
+            selectedClient?.status === 'RECHAZADO' ? (
               <PendingVerificationView
                 type="CLIENT"
                 data={selectedClient}
@@ -967,6 +1000,9 @@ export default function App() {
                 type="STORE"
                 data={selectedStore}
                 stores={stores}
+                config={config}
+                dolarRateInfo={dolarRateInfo}
+                onNotify={handleNotify}
                 onRefresh={() => {
                   const refreshed = stores.find(s => s.id === selectedStore?.id);
                   if (refreshed) setSelectedStore(refreshed);

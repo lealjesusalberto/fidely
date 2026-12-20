@@ -1,4 +1,6 @@
 import React, { useState, useEffect } from 'react';
+import { MAX_STAMPS_PER_CARD, WELCOME_GIFT_STAMPS, getEffectiveCommissionDetails } from '../utils/subscriptionUtils';
+import { findReferrerByCode, getClientReferralCode, canReferInStore, generateAlphanumericReferralCode } from '../utils/referralUtils';
 import {
   Sparkles,
   Store,
@@ -114,6 +116,16 @@ export default function LoginView({
   ) : null;
 
   // Mode: 'JOIN' | 'LOGIN' | 'REGISTER' | 'REGISTER_STORE'
+  const [referralCodeInput, setReferralCodeInput] = useState(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const fromUrl = params.get('ref') || params.get('referido');
+      if (fromUrl && fromUrl.trim()) return fromUrl.trim().toUpperCase();
+      return localStorage.getItem('fidely_pending_ref') || '';
+    } catch (_) {
+      return '';
+    }
+  });
   const [activeTab, setActiveTab] = useState(() => {
     if (joinStoreId) return 'JOIN';
     if (isDirectStoreRegister()) return 'REGISTER_STORE';
@@ -245,8 +257,8 @@ export default function LoginView({
             logo: storeToLink.logo || '',
             cardColor: storeToLink.cardColor || '#70092B',
             cardGradient: storeToLink.cardGradient || '',
-            currentStamps: 0,
-            stampsTarget: Number(storeToLink.stampsTarget || 6),
+            currentStamps: WELCOME_GIFT_STAMPS,
+            stampsTarget: Math.min(MAX_STAMPS_PER_CARD, Number(storeToLink.stampsTarget || 6)),
             rewardTitle: storeToLink.rewardTitle || 'Premio de Fidelidad',
             stampRewards: storeToLink.stampRewards || [],
             stampsHistory: []
@@ -277,6 +289,30 @@ export default function LoginView({
           createdAt: new Date().toISOString(),
           registeredViaStoreId: storeToLink?.id || joinStoreId || 'GOOGLE_SIGN_IN',
           registrationSource: 'GOOGLE_SIGN_IN',
+          codigo_referido: generateAlphanumericReferralCode(),
+          referralCode: getClientReferralCode({ id: authUser.uid, docId: rawCedula }),
+          ...(() => {
+            const ref = referralCodeInput ? findReferrerByCode(clients, referralCodeInput) : null;
+            const targetSid = storeToLink?.id || joinStoreId || null;
+            const isValidRef = ref && ref.id !== authUser.uid && (!targetSid || canReferInStore(ref, targetSid));
+            return isValidRef
+              ? {
+                ...(targetSid ? {
+                  referredByByStore: {
+                    [targetSid]: {
+                      referrerClientId: ref.id,
+                      referralCode: referralCodeInput.trim().toUpperCase(),
+                      rewarded: false
+                    }
+                  }
+                } : {}),
+                referredByCode: referralCodeInput.trim().toUpperCase(),
+                referredByClientId: ref.id,
+                referredByStoreId: targetSid,
+                referralRewardedStores: {}
+              }
+              : {};
+          })(),
           loyaltyCards: initialCards
         };
       } else {
@@ -708,8 +744,8 @@ export default function LoginView({
             logo: storeToLink.logo || '',
             cardColor: storeToLink.cardColor || '#70092B',
             cardGradient: storeToLink.cardGradient || '',
-            currentStamps: 0,
-            stampsTarget: Number(storeToLink.stampsTarget || 6),
+            currentStamps: WELCOME_GIFT_STAMPS,
+            stampsTarget: Math.min(MAX_STAMPS_PER_CARD, Number(storeToLink.stampsTarget || 6)),
             rewardTitle: storeToLink.rewardTitle || 'Premio de Fidelidad',
             stampRewards: storeToLink.stampRewards || [],
             stampsHistory: []
@@ -740,6 +776,30 @@ export default function LoginView({
           createdAt: new Date().toISOString(),
           registeredViaStoreId: storeToLink?.id || joinStoreId || 'GOOGLE_SIGN_IN',
           registrationSource: 'GOOGLE_SIGN_IN',
+          codigo_referido: generateAlphanumericReferralCode(),
+          referralCode: getClientReferralCode({ id: authUser.uid, docId: rawCedula }),
+          ...(() => {
+            const ref = referralCodeInput ? findReferrerByCode(clients, referralCodeInput) : null;
+            const targetSid = storeToLink?.id || joinStoreId || null;
+            const isValidRef = ref && ref.id !== authUser.uid && (!targetSid || canReferInStore(ref, targetSid));
+            return isValidRef
+              ? {
+                ...(targetSid ? {
+                  referredByByStore: {
+                    [targetSid]: {
+                      referrerClientId: ref.id,
+                      referralCode: referralCodeInput.trim().toUpperCase(),
+                      rewarded: false
+                    }
+                  }
+                } : {}),
+                referredByCode: referralCodeInput.trim().toUpperCase(),
+                referredByClientId: ref.id,
+                referredByStoreId: targetSid,
+                referralRewardedStores: {}
+              }
+              : {};
+          })(),
           loyaltyCards: initialCards
         };
       } else {
@@ -753,8 +813,8 @@ export default function LoginView({
               logo: storeToLink.logo || '',
               cardColor: storeToLink.cardColor || '#70092B',
               cardGradient: storeToLink.cardGradient || '',
-              currentStamps: 0,
-              stampsTarget: Number(storeToLink.stampsTarget || 6),
+              currentStamps: WELCOME_GIFT_STAMPS,
+              stampsTarget: Math.min(MAX_STAMPS_PER_CARD, Number(storeToLink.stampsTarget || 6)),
               rewardTitle: storeToLink.rewardTitle || 'Premio de Fidelidad',
               stampRewards: storeToLink.stampRewards || [],
               stampsHistory: []
@@ -1504,10 +1564,31 @@ export default function LoginView({
                 <h2 style={{ fontSize: '1.45rem', fontWeight: 900, color: 'var(--text-main)', margin: '0 0 6px 0', letterSpacing: '-0.02em' }}>
                   {targetStore?.name || (joinStoreId ? `Comercio Aliado` : 'Club de Fidelidad')}
                 </h2>
-                <p style={{ fontSize: '0.86rem', color: 'var(--text-muted)', margin: '0 auto 22px auto', maxWidth: '360px', lineHeight: 1.45 }}>
+                <p style={{ fontSize: '0.86rem', color: 'var(--text-muted)', margin: '0 auto 16px auto', maxWidth: '360px', lineHeight: 1.45 }}>
                   Activa tu Tarjeta Digital en <strong>3 segundos</strong> para acumular sellos en esta visita y ganar tu premio: <br />
                   <strong style={{ color: 'var(--c-primary)' }}>🎁 {targetStore?.rewardTitle || 'Premio de Fidelidad'}</strong>
                 </p>
+
+                <div style={{
+                  marginBottom: '16px',
+                  padding: '10px 12px',
+                  borderRadius: '12px',
+                  background: referralCodeInput ? '#F0FDF4' : '#FDF7F9',
+                  border: `1px solid ${referralCodeInput ? '#BBF7D0' : '#EBD8DF'}`,
+                  textAlign: 'left'
+                }}>
+                  <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 800, color: referralCodeInput ? '#15803D' : '#70092B', marginBottom: '4px' }}>
+                    {referralCodeInput ? '🤝 Invitado con Código de Referido' : '¿Tienes código de referido? (Opcional)'}
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Ej. AB123CD (código alfanumérico)"
+                    value={referralCodeInput}
+                    onChange={(e) => setReferralCodeInput(e.target.value.toUpperCase())}
+                    className="form-input"
+                    style={{ width: '100%', padding: '8px 10px', fontSize: '0.82rem', fontWeight: 700, borderRadius: '8px' }}
+                  />
+                </div>
 
                 {loginError && (
                   <div style={{
@@ -2191,7 +2272,7 @@ export default function LoginView({
                     <span>REGISTRO OFICIAL DE COMERCIOS</span>
                   </div>
                   <h2>Registra tu Comercio en fidely</h2>
-                  <p>Activa tu terminal POS y fideliza a tus clientes con tu propia tarjeta digital de sellos.</p>
+                  <p>Sin suscripciones ni mensualidades fijas: activa tu terminal POS gratis y paga solo un {getEffectiveCommissionDetails({ category: storeCategory }, config).commissionPercent}% ({storeCategory}) cuando tus clientes completen su tarjeta.</p>
                 </div>
 
                 {/* Banner Interactivo: Guía y Beneficios para Comercios */}
@@ -3210,14 +3291,14 @@ export default function LoginView({
                       }}
                     >
                       <option value="Barbería / Peluquería">Barbería / Peluquería</option>
-                      <option value="Restaurante / Café">Restaurante / Café</option>
-                      <option value="Tienda de Ropa / Moda">Tienda de Ropa / Moda</option>
-                      <option value="Supermercado / Bodegón">Supermercado / Bodegón</option>
-                      <option value="Salud & Farmacia">Salud & Farmacia</option>
-                      <option value="Estética / Belleza">Estética / Belleza</option>
-                      <option value="Tecnología">Tecnología</option>
-                      <option value="Servicios">Servicios</option>
-                      <option value="Otro">Otro Comercio</option>
+                      <option value="Café & Heladería">Café & Heladería</option>
+                      <option value="Restaurante / Gastronomía">Restaurante / Gastronomía</option>
+                      <option value="Boutique / Ropa & Moda">Boutique / Ropa & Moda</option>
+                      <option value="Supermercado / Alimentos">Supermercado / Alimentos</option>
+                      <option value="Farmacia / Salud">Farmacia / Salud</option>
+                      <option value="Belleza / Cosmética">Belleza / Cosmética</option>
+                      <option value="Electrónica / Tecnología">Electrónica / Tecnología</option>
+                      <option value="Otro Comercio">Otro Comercio</option>
                     </select>
                   </div>
 

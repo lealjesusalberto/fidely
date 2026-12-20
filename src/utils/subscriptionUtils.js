@@ -4,10 +4,135 @@
 // Al alcanzar el tope de corte acumulado (ej. $15 USD), la tienda liquida su saldo por Pago Móvil a tasa BCV.
 
 export const SUBSCRIPTION_PRICE_USD = 5.0; // Fallback legacy
-export const DEFAULT_REDEMPTION_COMMISSION_PERCENT = 5.0; // 5% sobre compras acumuladas por tarjeta llena
+export const DEFAULT_REDEMPTION_COMMISSION_PERCENT = 4.0; // % base sobre compras acumuladas por tarjeta llena
 export const DEFAULT_CREDIT_LIMIT_USD = 15.0; // Tope acumulado antes de corte
+export const MAX_STAMPS_PER_CARD = 12; // Máximo de sellos permitidos por tarjeta
+export const WELCOME_GIFT_STAMPS = 2; // Siempre se regalan los 2 primeros sellos al cliente
 export const TRIAL_MONTHS = 0;
 export const TRIAL_DAYS = 0;
+
+// Tarifas sugeridas por rubro según margen comercial y ticket promedio
+export const DEFAULT_CATEGORY_COMMISSION_RATES = {
+  'Café & Heladería': 4.5,
+  'Comida Rápida & Snacks': 4.5,
+  'Barbería / Peluquería': 4.5,
+  'Belleza / Cosmética': 4.0,
+  'Panadería & Pastelería': 4.0,
+  'Tattoo Estudio': 4.0,
+  'Restaurante / Gastronomía': 3.5,
+  'Gimnasio & Fitness': 3.5,
+  'Suplementos de Gym / Fitness': 3.5,
+  'Mascotas & Veterinaria': 3.5,
+  'Taller Mecánico & Autolavado': 3.0,
+  'Librería & Papelería': 3.0,
+  'Boutique / Ropa & Moda': 2.5,
+  'Calzado / Zapatos': 2.5,
+  'Joyería & Accesorios': 2.5,
+  'Hogar / Muebles': 2.0,
+  'Ferretería & Construcción': 2.0,
+  'Farmacia / Salud': 2.0,
+  'Electrónica / Tecnología': 1.5,
+  'Supermercado / Alimentos': 1.5,
+  'Otro Comercio': 4.0
+};
+
+const CATEGORY_KEYWORD_RULES = [
+  { key: 'Farmacia / Salud', keywords: ['farmacia', 'salud', 'medicina', 'botica', 'optica'] },
+  { key: 'Supermercado / Alimentos', keywords: ['supermercado', 'bodegon', 'alimento', 'viveres', 'abasto', 'licor'] },
+  { key: 'Electrónica / Tecnología', keywords: ['electronica', 'tecnologia', 'celular', 'computacion', 'gadget'] },
+  { key: 'Ferretería & Construcción', keywords: ['ferreteria', 'construccion', 'pintura', 'herramienta'] },
+  { key: 'Hogar / Muebles', keywords: ['hogar', 'mueble', 'decoracion'] },
+  { key: 'Joyería & Accesorios', keywords: ['joyeria', 'reloj', 'accesorio'] },
+  { key: 'Calzado / Zapatos', keywords: ['calzado', 'zapato'] },
+  { key: 'Boutique / Ropa & Moda', keywords: ['boutique', 'ropa', 'moda'] },
+  { key: 'Librería & Papelería', keywords: ['libreria', 'papeleria'] },
+  { key: 'Taller Mecánico & Autolavado', keywords: ['taller', 'mecanico', 'autolavado', 'automotriz', 'car wash'] },
+  { key: 'Mascotas & Veterinaria', keywords: ['mascota', 'veterinaria', 'pet'] },
+  { key: 'Suplementos de Gym / Fitness', keywords: ['suplemento', 'nutricion', 'proteina'] },
+  { key: 'Gimnasio & Fitness', keywords: ['gimnasio', 'gym', 'fitness', 'crossfit'] },
+  { key: 'Tattoo Estudio', keywords: ['tattoo', 'tatuaje', 'piercing'] },
+  { key: 'Panadería & Pastelería', keywords: ['panaderia', 'pasteleria', 'bakery', 'reposteria'] },
+  { key: 'Belleza / Cosmética', keywords: ['belleza', 'cosmetica', 'estetica', 'spa', 'unas'] },
+  { key: 'Barbería / Peluquería', keywords: ['barberia', 'peluqueria', 'estilista'] },
+  { key: 'Comida Rápida & Snacks', keywords: ['comida rapida', 'snack', 'hamburguesa', 'pizza', 'sushi', 'grill'] },
+  { key: 'Restaurante / Gastronomía', keywords: ['restaurante', 'gastronomia'] },
+  { key: 'Café & Heladería', keywords: ['cafe', 'cafeteria', 'heladeria', 'postre'] },
+  { key: 'Otro Comercio', keywords: ['otro', 'servicio'] }
+];
+
+function normalizeCategoryText(value = '') {
+  return String(value)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+export function resolveCanonicalCategory(category, config = {}) {
+  if (!category) return '';
+  const raw = String(category).trim();
+
+  if (config?.categoryCommissionRates?.[raw] !== undefined || DEFAULT_CATEGORY_COMMISSION_RATES[raw] !== undefined) {
+    return raw;
+  }
+
+  const normalized = normalizeCategoryText(raw);
+  const allKeys = Object.keys({
+    ...DEFAULT_CATEGORY_COMMISSION_RATES,
+    ...(config?.categoryCommissionRates || {})
+  });
+  const caseInsensitiveExact = allKeys.find(k => normalizeCategoryText(k) === normalized);
+  if (caseInsensitiveExact) return caseInsensitiveExact;
+
+  const matchedRule = CATEGORY_KEYWORD_RULES.find(rule =>
+    rule.keywords.some(kw => normalized.includes(kw))
+  );
+  return matchedRule ? matchedRule.key : raw;
+}
+
+/**
+ * Resuelve el % de comisión efectivo para una tienda:
+ * 1. Tarifa personalizada de la tienda (store.commissionPercent)
+ * 2. Tarifa por categoría/rubro (config.categoryCommissionRates o sugerida)
+ * 3. Tarifa base global (config.redemptionCommissionPercent o 4.0%)
+ */
+export function getEffectiveCommissionDetails(store = {}, config = {}) {
+  const storeRaw = store?.commissionPercent;
+  if (storeRaw !== undefined && storeRaw !== null && storeRaw !== '') {
+    const parsed = parseFloat(storeRaw);
+    if (!Number.isNaN(parsed) && parsed >= 0) {
+      return { commissionPercent: parsed, commissionSource: 'STORE' };
+    }
+  }
+
+  const rawCategory = store?.category || store?.storeCategory;
+  const category = resolveCanonicalCategory(rawCategory, config);
+  if (category) {
+    const configRate = config?.categoryCommissionRates?.[category];
+    if (configRate !== undefined && configRate !== null && configRate !== '') {
+      const parsed = parseFloat(configRate);
+      if (!Number.isNaN(parsed) && parsed >= 0) {
+        return { commissionPercent: parsed, commissionSource: 'CATEGORY' };
+      }
+    }
+    if (DEFAULT_CATEGORY_COMMISSION_RATES[category] !== undefined) {
+      return {
+        commissionPercent: DEFAULT_CATEGORY_COMMISSION_RATES[category],
+        commissionSource: 'CATEGORY'
+      };
+    }
+  }
+
+  const globalRaw = config?.redemptionCommissionPercent;
+  const globalParsed = globalRaw !== undefined && globalRaw !== null && globalRaw !== ''
+    ? parseFloat(globalRaw)
+    : DEFAULT_REDEMPTION_COMMISSION_PERCENT;
+
+  return {
+    commissionPercent: !Number.isNaN(globalParsed) && globalParsed >= 0 ? globalParsed : DEFAULT_REDEMPTION_COMMISSION_PERCENT,
+    commissionSource: 'GLOBAL'
+  };
+}
 
 /**
  * Calcula la comisión que corresponde a Fidely cuando se completa una tarjeta / canje.
@@ -18,10 +143,8 @@ export function calculateRedemptionCommission({
   config = {},
   clientPurchases = []
 }) {
-  const safeStamps = Math.max(1, parseInt(stampsCount, 10) || parseInt(store?.stampsTarget, 10) || 6);
-  const commissionPercent = parseFloat(
-    store?.commissionPercent ?? config?.redemptionCommissionPercent ?? DEFAULT_REDEMPTION_COMMISSION_PERCENT
-  ) || DEFAULT_REDEMPTION_COMMISSION_PERCENT;
+  const safeStamps = Math.min(MAX_STAMPS_PER_CARD, Math.max(1, parseInt(stampsCount, 10) || parseInt(store?.stampsTarget, 10) || 6));
+  const { commissionPercent, commissionSource } = getEffectiveCommissionDetails(store, config);
 
   const minPerStamp = parseFloat(store?.minPurchaseUsd ?? store?.minPurchaseForStamp ?? 10) || 10;
 
@@ -44,6 +167,7 @@ export function calculateRedemptionCommission({
     stampsCount: safeStamps,
     accumulatedSpendUsd,
     commissionPercent,
+    commissionSource,
     commissionUsd
   };
 }
@@ -163,9 +287,7 @@ export function getStoreSubscriptionDetails(store, config = {}, dolarRateInfo = 
   const isExempt = Boolean(store.subscriptionExempt);
 
   // 4. Modelo por Resultados (% por Tarjeta Llena / Canje)
-  const commissionPercent = parseFloat(
-    store.commissionPercent ?? config?.redemptionCommissionPercent ?? DEFAULT_REDEMPTION_COMMISSION_PERCENT
-  ) || DEFAULT_REDEMPTION_COMMISSION_PERCENT;
+  const { commissionPercent, commissionSource } = getEffectiveCommissionDetails(store, config);
   const creditLimitUsd = config?.commissionCreditLimitUsd !== undefined
     ? Math.max(0, parseFloat(config.commissionCreditLimitUsd) || 0)
     : DEFAULT_CREDIT_LIMIT_USD;
@@ -227,6 +349,7 @@ export function getStoreSubscriptionDetails(store, config = {}, dolarRateInfo = 
     pendingPayment,
     // Campos del nuevo modelo por resultados
     commissionPercent,
+    commissionSource,
     creditLimitUsd,
     commissionOwedUsd,
     totalCommissionsPaidUsd,
@@ -246,4 +369,56 @@ export function isStoreSubscriptionBlocked(store, config = {}) {
 
   const details = getStoreSubscriptionDetails(store, config);
   return details.isBlocked;
+}
+
+/**
+ * Resume el rango o valor único del % de comisión configurado por rubro/categoría.
+ */
+export function getCommissionRateSummary(config = {}) {
+  const globalRaw = config?.redemptionCommissionPercent;
+  const globalParsed = globalRaw !== undefined && globalRaw !== null && globalRaw !== ''
+    ? parseFloat(globalRaw)
+    : DEFAULT_REDEMPTION_COMMISSION_PERCENT;
+  const baseRate = !Number.isNaN(globalParsed) && globalParsed >= 0
+    ? globalParsed
+    : DEFAULT_REDEMPTION_COMMISSION_PERCENT;
+
+  const mergedRates = {
+    ...DEFAULT_CATEGORY_COMMISSION_RATES,
+    ...(config?.categoryCommissionRates || {})
+  };
+  const numericRates = Object.values(mergedRates)
+    .map(v => parseFloat(v))
+    .filter(v => !Number.isNaN(v) && v >= 0);
+
+  if (numericRates.length === 0) {
+    return {
+      minRate: baseRate,
+      maxRate: baseRate,
+      baseRate,
+      rangeLabel: `${baseRate}%`,
+      descriptionLabel: `un ${baseRate}%`
+    };
+  }
+
+  const minRate = Math.min(...numericRates);
+  const maxRate = Math.max(...numericRates);
+
+  if (minRate === maxRate) {
+    return {
+      minRate,
+      maxRate,
+      baseRate,
+      rangeLabel: `${minRate}%`,
+      descriptionLabel: `un ${minRate}%`
+    };
+  }
+
+  return {
+    minRate,
+    maxRate,
+    baseRate,
+    rangeLabel: `${minRate}%–${maxRate}%`,
+    descriptionLabel: `entre ${minRate}% y ${maxRate}% según el rubro`
+  };
 }

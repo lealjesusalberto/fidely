@@ -19,8 +19,10 @@ import {
 } from 'lucide-react';
 import { fireRedemptionConfetti } from '../utils/confetti';
 import HeroStoresMapMotion from './HeroStoresMapMotion';
+import { getCommissionRateSummary } from '../utils/subscriptionUtils';
 
-export default function LandingPageView({ onNavigate }) {
+export default function LandingPageView({ onNavigate, config }) {
+  const commissionSummary = getCommissionRateSummary(config);
   // Real-time Scroll Parallax & Scroll-Driven Observer
   const [scrollY, setScrollY] = useState(0);
 
@@ -128,6 +130,10 @@ export default function LandingPageView({ onNavigate }) {
     {
       q: "¿El cliente puede tener tarjetas de varios comercios aliados a la vez?",
       a: "Sí. Fidely Club es una red multitienda donde cada cliente tiene un tarjetero digital ordenado. Cada comercio aliado tiene su propia tarjeta independiente, con sus propios sellos y premios exclusivos que no se mezclan con los de otras tiendas."
+    },
+    {
+      q: "¿Tiene algún costo de suscripción o mensualidad fija para mi comercio?",
+      a: `No. En Fidely no pagas suscripciones ni mensualidades fijas. Tu comercio opera gratis desde el día 1 y solo aportas ${commissionSummary.descriptionLabel} sobre las compras acumuladas cuando un cliente llena su tarjeta y canjea su premio. Si no hay canjes, pagas $0.`
     },
     {
       q: "¿Cómo se previene el fraude o los sellos duplicados?",
@@ -2301,7 +2307,7 @@ export default function LandingPageView({ onNavigate }) {
             </h2>
 
             <p style={{ fontSize: '1.02rem', color: '#D6D3D1', lineHeight: 1.55, marginBottom: '32px' }}>
-              Multiplica las visitas de tus compradores, elimina los cartones y dale a tu negocio una presencia digital de primer nivel.
+              Sin suscripciones ni mensualidades fijas: opera gratis desde el día 1 y paga solo {commissionSummary.descriptionLabel} cuando tus clientes completan su tarjeta y canjean su premio.
             </p>
 
             <div style={{ display: 'flex', gap: '14px', flexWrap: 'wrap', justifyContent: 'center' }}>

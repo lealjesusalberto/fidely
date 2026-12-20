@@ -56,7 +56,16 @@ import StoreLogoBadge from './StoreLogoBadge';
 import StoreProfileModal from './StoreProfileModal';
 import StoreQrPrintStand from './StoreQrPrintStand';
 import AdminStoresMapModal from './AdminStoresMapModal';
-import { getStoreSubscriptionDetails, parseDateSafe, SUBSCRIPTION_PRICE_USD } from '../utils/subscriptionUtils';
+import {
+  getStoreSubscriptionDetails,
+  getEffectiveCommissionDetails,
+  DEFAULT_CATEGORY_COMMISSION_RATES,
+  getCommissionRateSummary,
+  MAX_STAMPS_PER_CARD,
+  WELCOME_GIFT_STAMPS,
+  parseDateSafe,
+  SUBSCRIPTION_PRICE_USD
+} from '../utils/subscriptionUtils';
 import { firebaseConfig, db, rtdb } from '../firebase/config';
 import { 
   collection, 
@@ -73,18 +82,30 @@ import {
   remove as dbRemove 
 } from 'firebase/database';
 import { 
+  COLLECTIONS,
+  subscribeCollection,
   seedDatabaseToFirebase, 
   checkFirebaseConnection, 
   cleanDatabaseForProduction, 
   saveStore, 
   saveReward,
   saveClient,
+  saveExpense,
+  removeExpense,
   removeStore,
   removeClient,
   registerDeletedUser,
   saveConfig,
   syncRtdbToFirestore
 } from '../firebase/firestoreService';
+import {
+  BarChartCard,
+  DonutBreakdownCard,
+  HorizontalBarListCard,
+  buildLastNDaysBuckets,
+  toDayKey,
+  findAbsentRecurrentClients
+} from './AnalyticsCharts';
 
 function getStoreWhatsAppUrl(phone) {
   if (!phone) return null;
@@ -118,7 +139,7 @@ function TablePagination({
         justifyContent: 'space-between',
         padding: '10px 16px',
         borderTop: '1px solid var(--border-subtle)',
-        background: '#FAF8F5',
+        background: '#F8FAFC',
         borderRadius: '0 0 12px 12px',
         fontSize: '0.78rem',
         color: 'var(--text-muted)'
@@ -137,7 +158,7 @@ function TablePagination({
       gap: '12px',
       padding: '12px 16px',
       borderTop: '1px solid var(--border-subtle)',
-      background: '#FAF8F5',
+      background: '#F8FAFC',
       borderRadius: '0 0 12px 12px',
       fontSize: '0.80rem',
       color: 'var(--text-muted)'
@@ -1321,7 +1342,8 @@ export default function AdminPanelView({
       manager: '',
       email: '',
       cashbackPercent: config?.defaultCashbackPercent ?? 5.0,
-      canEditPercent: false
+      canEditPercent: false,
+      commissionPercent: ''
     });
     setShowStoreModal(true);
   };
@@ -1337,7 +1359,8 @@ export default function AdminPanelView({
       manager: st.manager || '',
       email: st.email || '',
       cashbackPercent: st.cashbackPercent ?? config?.defaultCashbackPercent ?? 5.0,
-      canEditPercent: Boolean(st.canEditPercent)
+      canEditPercent: Boolean(st.canEditPercent),
+      commissionPercent: (st.commissionPercent !== undefined && st.commissionPercent !== null && st.commissionPercent !== '') ? st.commissionPercent : ''
     });
     setShowStoreModal(true);
   };
@@ -1348,6 +1371,14 @@ export default function AdminPanelView({
       onNotify('El nombre de la tienda es requerido', 'error');
       return;
     }
+
+    const parsedCustomCommission =
+      storeForm.commissionPercent !== undefined &&
+      storeForm.commissionPercent !== null &&
+      String(storeForm.commissionPercent).trim() !== '' &&
+      !Number.isNaN(parseFloat(storeForm.commissionPercent))
+        ? Math.max(0, Math.min(50, parseFloat(storeForm.commissionPercent)))
+        : null;
 
     if (editingStore) {
       const updated = {
@@ -1361,6 +1392,7 @@ export default function AdminPanelView({
         email: storeForm.email.trim().toLowerCase() || editingStore.email,
         cashbackPercent: parseFloat(storeForm.cashbackPercent || config?.defaultCashbackPercent || 5.0),
         canEditPercent: Boolean(storeForm.canEditPercent),
+        commissionPercent: parsedCustomCommission,
         updatedAt: new Date().toISOString()
       };
       await saveStore(updated);
@@ -1394,6 +1426,7 @@ export default function AdminPanelView({
       qrCode: `FIDELY-LOCAL-${newStoreId}`,
       cashbackPercent: parseFloat(storeForm.cashbackPercent || config?.defaultCashbackPercent || 5.0),
       canEditPercent: Boolean(storeForm.canEditPercent),
+      commissionPercent: parsedCustomCommission,
       status: 'APROBADO',
       createdAt: now.toISOString(),
       trialMonths: trialMonths,
@@ -1408,7 +1441,7 @@ export default function AdminPanelView({
       setStores(prev => [...prev.filter(s => s.id !== newStore.id), newStore]);
     }
     setShowStoreModal(false);
-    setStoreForm({ name: '', category: 'Boutique / Ropa & Moda', city: '', address: '', manager: '', email: '', cashbackPercent: 5.0, canEditPercent: false });
+    setStoreForm({ name: '', category: 'Boutique / Ropa & Moda', city: '', address: '', manager: '', email: '', cashbackPercent: 5.0, canEditPercent: false, commissionPercent: '' });
     onNotify(`¡Tienda "${newStore.name}" registrada con éxito! (ID: ${newStore.id})`, 'success');
   };
 
@@ -1545,6 +1578,38 @@ export default function AdminPanelView({
   };
 
   // Permanently delete a client from Cloud Firestore and Realtime Database
+  const handleGrantWelcomeStampsToAll = async () => {
+    let updatedCount = 0;
+    const nextClients = [];
+    for (const c of (clients || [])) {
+      const cards = Array.isArray(c.loyaltyCards) ? c.loyaltyCards : [];
+      let changed = false;
+      const upgraded = cards.map((card) => {
+        const hasRedeemed = Number(card.completedCycles || 0) > 0;
+        const cur = Number(card.currentStamps || 0);
+        if (!hasRedeemed && cur < WELCOME_GIFT_STAMPS) {
+          changed = true;
+          return { ...card, currentStamps: WELCOME_GIFT_STAMPS };
+        }
+        return card;
+      });
+      if (changed) {
+        updatedCount += 1;
+        const updatedClient = { ...c, loyaltyCards: upgraded };
+        nextClients.push(updatedClient);
+        await saveClient(updatedClient);
+      } else {
+        nextClients.push(c);
+      }
+    }
+    if (updatedCount > 0) {
+      setClients(nextClients);
+      onNotify(`Se acreditaron los ${WELCOME_GIFT_STAMPS} sellos iniciales en Firestore a ${updatedCount} cliente(s).`, 'success');
+    } else {
+      onNotify('Todos los clientes ya tienen sus 2 sellos iniciales aplicados.', 'info');
+    }
+  };
+
   const handleDeleteClient = async (clientId) => {
     const targetClient = clients.find(c => c.id === clientId);
     const clientName = targetClient?.name || 'este cliente';
@@ -1570,12 +1635,225 @@ export default function AdminPanelView({
   };
 
   // Config form state (RN-10)
-  const [configForm, setConfigForm] = useState({ ...config });
+  const [configForm, setRawConfigForm] = useState({
+    ...config,
+    categoryCommissionRates: {
+      ...DEFAULT_CATEGORY_COMMISSION_RATES,
+      ...(config?.categoryCommissionRates || {})
+    }
+  });
+  const isConfigDirtyRef = useRef(false);
+  const setConfigForm = (updater) => {
+    isConfigDirtyRef.current = true;
+    setRawConfigForm(updater);
+  };
   const [isSavingConfig, setIsSavingConfig] = useState(false);
 
   useEffect(() => {
-    setConfigForm(prev => ({ ...prev, ...config }));
+    if (!config) return;
+    if (isConfigDirtyRef.current) {
+      setRawConfigForm(prev => ({
+        ...prev,
+        vesExchangeRate: config.vesExchangeRate ?? prev.vesExchangeRate
+      }));
+      return;
+    }
+    setRawConfigForm(prev => ({
+      ...prev,
+      ...config,
+      categoryCommissionRates: {
+        ...DEFAULT_CATEGORY_COMMISSION_RATES,
+        ...(config.categoryCommissionRates || {})
+      }
+    }));
   }, [config]);
+
+  // Gastos operativos del Admin (persistidos en Firestore)
+  const [adminExpenses, setAdminExpenses] = useState([]);
+  const [expenseForm, setExpenseForm] = useState({
+    description: '',
+    category: 'Operación / Servidores',
+    amountUsd: '',
+    paymentMethod: 'Pago Móvil',
+    date: new Date().toISOString().slice(0, 10)
+  });
+  const [isSavingExpense, setIsSavingExpense] = useState(false);
+
+  useEffect(() => {
+    const unsub = subscribeCollection(
+      COLLECTIONS.EXPENSES,
+      (docs) => {
+        const sorted = [...docs].sort((a, b) => String(b.date || b.createdAt || '').localeCompare(String(a.date || a.createdAt || '')));
+        setAdminExpenses(sorted);
+      },
+      (err) => console.warn('Error suscribiendo gastos:', err)
+    );
+    return () => { if (typeof unsub === 'function') unsub(); };
+  }, []);
+
+  const handleAddExpense = async (e) => {
+    e.preventDefault();
+    const amount = parseFloat(expenseForm.amountUsd);
+    if (!expenseForm.description.trim() || Number.isNaN(amount) || amount <= 0) {
+      onNotify('Ingresa una descripción y un monto válido mayor a $0.', 'error');
+      return;
+    }
+    setIsSavingExpense(true);
+    try {
+      const newExp = {
+        id: `EXP-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        description: expenseForm.description.trim(),
+        category: expenseForm.category || 'Otro',
+        amountUsd: parseFloat(amount.toFixed(2)),
+        paymentMethod: expenseForm.paymentMethod || 'Pago Móvil',
+        date: expenseForm.date || new Date().toISOString().slice(0, 10),
+        createdAt: new Date().toISOString()
+      };
+      await saveExpense(newExp);
+      setExpenseForm(prev => ({ ...prev, description: '', amountUsd: '' }));
+      onNotify(`Gasto "${newExp.description}" ($${newExp.amountUsd.toFixed(2)}) registrado.`, 'success');
+    } catch (err) {
+      onNotify('Error al guardar gasto: ' + err.message, 'error');
+    } finally {
+      setIsSavingExpense(false);
+    }
+  };
+
+  const handleDeleteExpense = async (expId) => {
+    if (!window.confirm('¿Eliminar este gasto registrado?')) return;
+    try {
+      await removeExpense(expId);
+      onNotify('Gasto eliminado.', 'info');
+    } catch (err) {
+      onNotify('Error al eliminar gasto: ' + err.message, 'error');
+    }
+  };
+
+  const adminAnalytics = useMemo(() => {
+    const buckets = buildLastNDaysBuckets(7);
+    const salesByDay = {};
+    const redemptionsByDay = {};
+
+    const validPurchases = (purchases || []).filter((p) => p.status !== 'ANULADA' && p.status !== 'RECHAZADA');
+    for (const p of validPurchases) {
+      const day = toDayKey(p.createdAt || p.date);
+      if (day) salesByDay[day] = (salesByDay[day] || 0) + (Number(p.netAmountUsd ?? p.amountUsd) || 0);
+    }
+
+    let stampsCount = 0;
+    let rewardsClaimedCount = 0;
+    let pendingClaimsCount = 0;
+    for (const r of (redemptions || [])) {
+      const isReward = r.type === 'STAMP_REWARD_CLAIM' || (r.rewardTitle && !String(r.rewardTitle).includes('+1 Sello'));
+      if (isReward) {
+        if (r.status === 'PENDIENTE') pendingClaimsCount += 1;
+        else rewardsClaimedCount += 1;
+      } else {
+        stampsCount += 1;
+      }
+      const day = toDayKey(r.createdAt || r.dateGenerated || r.date);
+      if (day) redemptionsByDay[day] = (redemptionsByDay[day] || 0) + 1;
+    }
+
+    const salesAndRedemptions7Days = buckets.map((b) => ({
+      key: b.key,
+      label: b.label,
+      value: Number((salesByDay[b.key] || 0).toFixed(2)),
+      secondaryValue: redemptionsByDay[b.key] || 0
+    }));
+
+    const nowMs = Date.now();
+    const msPerDay = 24 * 60 * 60 * 1000;
+    const storeActivity = (stores || []).map((st) => {
+      const stPurchases = validPurchases.filter((p) => p.storeId === st.id);
+      const stRedemptions = (redemptions || []).filter((r) => r.storeId === st.id);
+      const totalUsd = stPurchases.reduce((s, p) => s + (Number(p.netAmountUsd ?? p.amountUsd) || 0), 0);
+      const opsCount = stPurchases.length + stRedemptions.length;
+      const datesMs = [
+        ...stPurchases.map((p) => new Date(p.createdAt || p.date || 0).getTime()),
+        ...stRedemptions.map((r) => new Date(r.createdAt || r.dateGenerated || r.date || 0).getTime())
+      ].filter((ms) => ms > 0);
+      const lastMs = datesMs.length > 0 ? Math.max(...datesMs) : 0;
+      const daysInactive = lastMs > 0 ? Math.floor((nowMs - lastMs) / msPerDay) : 999;
+
+      return {
+        id: st.id,
+        name: st.name || 'Comercio',
+        category: st.category || 'Comercio',
+        totalUsd,
+        opsCount,
+        daysInactive,
+        score: opsCount * 10 + totalUsd
+      };
+    });
+
+    const activeStoresRanking = [...storeActivity]
+      .filter((s) => s.opsCount > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 6)
+      .map((s) => ({
+        id: s.id,
+        label: s.name,
+        value: s.opsCount,
+        hint: `$${s.totalUsd.toFixed(2)} en ventas • Últ. actividad hace ${s.daysInactive === 999 ? 'N/A' : `${s.daysInactive}d`}`,
+        color: '#70092B'
+      }));
+
+    const inactiveStoresRanking = [...storeActivity]
+      .filter((s) => s.opsCount === 0 || s.daysInactive >= 15)
+      .sort((a, b) => b.daysInactive - a.daysInactive)
+      .slice(0, 6)
+      .map((s) => ({
+        id: s.id,
+        label: s.name,
+        value: s.opsCount === 0 ? 100 : Math.min(100, s.daysInactive),
+        hint: s.opsCount === 0 ? `${s.category} • Sin operaciones registradas` : `${s.category} • ${s.opsCount} op. históricas`,
+        daysInactive: s.daysInactive,
+        opsCount: s.opsCount,
+        color: '#DC2626'
+      }));
+
+    const absentRecurrentClients = findAbsentRecurrentClients({
+      clients,
+      purchases: validPurchases,
+      redemptions,
+      minDaysAbsent: 10
+    });
+
+    const totalCommissionsCollectedUsd = (stores || []).reduce(
+      (sum, st) => sum + (Number(st.totalCommissionsPaidUsd) || 0),
+      0
+    );
+    const totalExpensesUsd = adminExpenses.reduce((sum, exp) => sum + (Number(exp.amountUsd) || 0), 0);
+
+    const expensesByCategoryMap = {};
+    for (const exp of adminExpenses) {
+      const cat = exp.category || 'Otro';
+      expensesByCategoryMap[cat] = (expensesByCategoryMap[cat] || 0) + (Number(exp.amountUsd) || 0);
+    }
+    const expensesByCategory = Object.entries(expensesByCategoryMap)
+      .sort((a, b) => b[1] - a[1])
+      .map(([cat, val]) => ({
+        id: cat,
+        label: cat,
+        value: Number(val.toFixed(2)),
+        color: '#70092B'
+      }));
+
+    return {
+      salesAndRedemptions7Days,
+      stampsCount,
+      rewardsClaimedCount,
+      pendingClaimsCount,
+      activeStoresRanking,
+      inactiveStoresRanking,
+      absentRecurrentClients,
+      totalCommissionsCollectedUsd,
+      totalExpensesUsd,
+      netBalanceUsd: totalCommissionsCollectedUsd - totalExpensesUsd,
+      expensesByCategory
+    };
+  }, [purchases, redemptions, stores, clients, adminExpenses]);
 
   // Firebase Cloud State
   const [isFbSyncing, setIsFbSyncing] = useState(false);
@@ -1731,12 +2009,12 @@ service cloud.firestore {
             storeName: storeObj.name
           };
         } else {
-          stampsAfter = Math.max(0, delta);
+          stampsAfter = Math.max(0, WELCOME_GIFT_STAMPS + delta);
           existingCards.push({
             storeId: storeObj.id,
             storeName: storeObj.name,
             currentStamps: stampsAfter,
-            stampsTarget: stampsTarget,
+            stampsTarget: Math.min(MAX_STAMPS_PER_CARD, stampsTarget),
             createdAt: currentDate
           });
         }
@@ -1907,7 +2185,13 @@ service cloud.firestore {
         allowPushResend: configForm.allowPushResend !== false,
         pushResendCooldownHours: parseInt(configForm.pushResendCooldownHours, 10) || 24,
         // Modelo por Resultados (% por Tarjeta Llena / Canje)
-        redemptionCommissionPercent: parseFloat(configForm.redemptionCommissionPercent) >= 0 ? parseFloat(configForm.redemptionCommissionPercent) : 5.0,
+        redemptionCommissionPercent: parseFloat(configForm.redemptionCommissionPercent) >= 0 ? parseFloat(configForm.redemptionCommissionPercent) : 4.0,
+        categoryCommissionRates: Object.keys(DEFAULT_CATEGORY_COMMISSION_RATES).reduce((acc, cat) => {
+          const raw = configForm.categoryCommissionRates?.[cat];
+          const parsed = raw !== undefined && raw !== null && raw !== '' ? parseFloat(raw) : DEFAULT_CATEGORY_COMMISSION_RATES[cat];
+          acc[cat] = !Number.isNaN(parsed) && parsed >= 0 ? Math.min(50, parsed) : DEFAULT_CATEGORY_COMMISSION_RATES[cat];
+          return acc;
+        }, {}),
         commissionCreditLimitUsd: parseFloat(configForm.commissionCreditLimitUsd) >= 0 ? parseFloat(configForm.commissionCreditLimitUsd) : 15.0,
         storeTrialMonths: configForm.storeTrialMonths !== undefined ? Math.max(0, parseInt(configForm.storeTrialMonths, 10) || 0) : 0,
         subscriptionPriceUsd: parseFloat(configForm.subscriptionPriceUsd) >= 0 ? parseFloat(configForm.subscriptionPriceUsd) : 5.0,
@@ -1919,13 +2203,21 @@ service cloud.firestore {
         requireStoreApproval: configForm.requireStoreApproval !== false,
       };
 
-      if (setConfig) setConfig(updatedConfig);
-      try {
-        if (saveConfig) await saveConfig(updatedConfig);
-      } catch (err) {
-        console.warn('Error guardando config en firestore:', err);
+      const sanitizedConfig = Object.fromEntries(
+        Object.entries(updatedConfig).filter(([, value]) => value !== undefined)
+      );
+
+      if (setConfig) setConfig(sanitizedConfig);
+      const saveResult = saveConfig ? await saveConfig(sanitizedConfig) : { success: true };
+      if (saveResult && saveResult.success === false) {
+        console.warn('Error guardando config en firestore:', saveResult.error);
+        if (onNotify) {
+          onNotify('No se pudo guardar en la nube: ' + (saveResult.error?.message || 'verifica tu sesión de administrador e intenta de nuevo'), 'error');
+        }
+        return;
       }
 
+      isConfigDirtyRef.current = false;
       if (onNotify) {
         onNotify('🎉 ¡Parámetros comerciales y políticas guardados con éxito!', 'success');
       }
@@ -1981,11 +2273,10 @@ service cloud.firestore {
             <span style={{ fontSize: '0.72rem', opacity: 0.75, fontWeight: 700 }}>({stores.length})</span>
           </button>
 
-          {/* 3. Aprobaciones */}
+          {/* 3. Aprobaciones (Solo Tiendas) */}
           {(() => {
             const pStores = stores.filter(s => s.status === 'PENDIENTE');
-            const pClients = clients.filter(c => c.status === 'PENDIENTE');
-            const totalPending = pStores.length + pClients.length;
+            const totalPending = pStores.length;
             const isApprovalsActive = activeTab === 'APPROVALS' && approvalFilter === 'PENDING';
 
             return (
@@ -1993,7 +2284,7 @@ service cloud.firestore {
                 type="button"
                 onClick={() => {
                   setActiveTab('APPROVALS');
-                  setApprovalSection(pStores.length > 0 ? 'STORES' : 'CLIENTS');
+                  setApprovalSection('STORES');
                   setApprovalFilter('PENDING');
                 }}
                 className={`admin-sidebar-link ${isApprovalsActive ? 'active' : ''}`}
@@ -2026,6 +2317,18 @@ service cloud.firestore {
                 {pendingPaymentsCount}
               </span>
             )}
+          </button>
+
+          {/* 4b. Gastos Operativos */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('EXPENSES')}
+            className={`admin-sidebar-link ${activeTab === 'EXPENSES' ? 'active' : ''}`}
+          >
+            <div className="admin-sidebar-link-left">
+              <DollarSign size={16} color={activeTab === 'EXPENSES' ? 'var(--c-accent)' : '#64748B'} />
+              <span>Gastos</span>
+            </div>
           </button>
 
           {/* 5. Clientes */}
@@ -2063,7 +2366,7 @@ service cloud.firestore {
               <span>Catálogo</span>
             </div>
             {rewards.filter(r => r.status === 'PENDIENTE').length > 0 && (
-              <span className="admin-nav-badge" style={{ background: '#DE8B76', color: '#FFFFFF' }}>
+              <span className="admin-nav-badge" style={{ background: '#70092B', color: '#FFFFFF' }}>
                 {rewards.filter(r => r.status === 'PENDIENTE').length}
               </span>
             )}
@@ -2120,93 +2423,146 @@ service cloud.firestore {
 
       {/* ÁREA DE CONTENIDO PRINCIPAL */}
       <main className="admin-main-content">
-        {/* Top Header */}
-        <div style={{ marginBottom: '8px' }}>
-          <h1 style={{ fontSize: '1.45rem', fontWeight: 800, margin: 0, color: 'var(--text-main)' }}>
-            Panel Administrativo & Auditoría
-          </h1>
-          <p style={{ color: 'var(--text-muted)', fontSize: '0.82rem', margin: '4px 0 0 0' }}>
-            Métricas de fidelización, libro de auditoría de sellos, catálogo y reglas comerciales.
-          </p>
+        {/* Hero Banner Principal (Patrón Avícola-Coste en Vinotinto & Amarillo) */}
+        <div className="hero-banner">
+          <div className="hero-banner-content">
+            <div className="hero-status-tag">
+              <span className="pulse-dot" />
+              <span>Sistema en Línea • Red Fidely</span>
+            </div>
+            <h1 className="hero-title">Panel Administrativo & Auditoría</h1>
+            <p className="hero-subtitle">
+              Métricas de fidelización en vivo, liquidaciones por canje ({getCommissionRateSummary(config).rangeLabel}), catálogo y reglas comerciales.
+            </p>
+          </div>
+          <div className="hero-banner-actions">
+            <button
+              type="button"
+              className="btn btn-hero-white"
+              onClick={() => { setActiveTab('APPROVALS'); setApprovalSection('STORES'); setApprovalFilter('ALL'); }}
+            >
+              <Store size={16} />
+              <span>Ver Tiendas ({totalStoresCount})</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-hero-secondary"
+              onClick={() => setActiveTab('RULES')}
+            >
+              <span>Reglas &amp; {getCommissionRateSummary(config).rangeLabel}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Barra de Acciones Rápidas (Chips estilo Avícola-Coste: fondo blanco + ícono de color) */}
+        <div className="quick-actions-bar">
+          <button
+            type="button"
+            className={`quick-action-chip chip-vino ${activeTab === 'APPROVALS' ? 'is-active' : ''}`}
+            onClick={() => { setActiveTab('APPROVALS'); setApprovalSection('STORES'); setApprovalFilter('ALL'); }}
+          >
+            <Store size={15} />
+            <span>Comercios ({totalStoresCount})</span>
+          </button>
+          <button
+            type="button"
+            className={`quick-action-chip chip-gold ${activeTab === 'PAYMENTS' ? 'is-active' : ''}`}
+            onClick={() => setActiveTab('PAYMENTS')}
+          >
+            <Award size={15} />
+            <span>Liquidaciones</span>
+          </button>
+          <button
+            type="button"
+            className={`quick-action-chip chip-green ${activeTab === 'CLIENTS' ? 'is-active' : ''}`}
+            onClick={() => setActiveTab('CLIENTS')}
+          >
+            <Users size={15} />
+            <span>Clientes ({totalClients})</span>
+          </button>
+          <button
+            type="button"
+            className={`quick-action-chip chip-blue ${activeTab === 'PUSH_STORES' ? 'is-active' : ''}`}
+            onClick={() => setActiveTab('PUSH_STORES')}
+          >
+            <Gift size={15} />
+            <span>Difusión Push</span>
+          </button>
+          <button
+            type="button"
+            className={`quick-action-chip chip-vino ${activeTab === 'RULES' ? 'is-active' : ''}`}
+            onClick={() => setActiveTab('RULES')}
+          >
+            <ArrowUpRight size={15} />
+            <span>Configuración</span>
+          </button>
         </div>
 
       {/* TAB 1: EXECUTIVE DASHBOARD */}
       {activeTab === 'DASHBOARD' && (
         <div>
-          {/* Top KPI Cards Grid with Yellow Accent presence */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 200px), 1fr))', gap: '14px', marginBottom: '20px' }}>
-            
+          {/* Top KPI Cards Grid (StatCard estilo Avícola-Coste) */}
+          <div className="stat-grid">
+
             {/* KPI 1 */}
-            <div className="glass-panel" style={{ padding: '18px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 800 }}>
-                  Clientes Registrados
-                </span>
-                <div style={{ width: '30px', height: '30px', borderRadius: '6px', background: '#F4FBF7', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                  <Users size={15} color="var(--c-primary)" />
+            <div className="stat stat-blue">
+              <div className="stat-top">
+                <span className="stat-label">Clientes Registrados</span>
+                <div className="stat-icon">
+                  <Users size={16} />
                 </div>
               </div>
-              <div style={{ fontSize: '1.8rem', fontWeight: 800 }}>{totalClients}</div>
-              <div style={{ fontSize: '0.74rem', color: 'var(--c-emerald)', marginTop: '2px', display: 'flex', alignItems: 'center', gap: '3px' }}>
-                <ArrowUpRight size={13} /> 100% activos
-              </div>
+              <span className="stat-value">{totalClients}</span>
+              <span className="stat-hint" style={{ color: '#059669', display: 'flex', alignItems: 'center', gap: '3px' }}>
+                <ArrowUpRight size={13} /> 100% activos en red
+              </span>
             </div>
 
             {/* KPI 2: Sellos Emitidos */}
-            <div className="glass-panel" style={{ padding: '18px', border: '1.5px solid var(--c-accent)', background: '#FFFEF5' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                <span style={{ fontSize: '0.74rem', color: '#854D0E', textTransform: 'uppercase', fontWeight: 800 }}>
-                  Sellos Digitales Acreditados
-                </span>
-                <div style={{ width: '30px', height: '30px', borderRadius: '6px', background: 'var(--c-accent)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                  <Award size={15} color="#080018" />
+            <div className="stat stat-gold">
+              <div className="stat-top">
+                <span className="stat-label">Sellos Digitales Acreditados</span>
+                <div className="stat-icon">
+                  <Award size={16} />
                 </div>
               </div>
-              <div style={{ fontSize: '1.8rem', fontWeight: 800, color: '#080018' }}>{totalStampsIssued} <span style={{ fontSize: '0.9rem', color: '#854D0E' }}>sellos</span></div>
-              <div style={{ fontSize: '0.74rem', color: '#854D0E', marginTop: '2px', fontWeight: 600 }}>
-                Acreditados en cartillas activas
-              </div>
+              <span className="stat-value">{totalStampsIssued}</span>
+              <span className="stat-hint">Acreditados en cartillas activas</span>
             </div>
 
             {/* KPI 3 */}
-            <div className="glass-panel" style={{ padding: '18px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 800 }}>
-                  Premios Entregados
-                </span>
-                <div style={{ width: '30px', height: '30px', borderRadius: '6px', background: '#ECFDF5', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                  <Gift size={15} color="var(--c-emerald)" />
+            <div className="stat stat-green">
+              <div className="stat-top">
+                <span className="stat-label">Premios Entregados</span>
+                <div className="stat-icon">
+                  <Gift size={16} />
                 </div>
               </div>
-              <div style={{ fontSize: '1.8rem', fontWeight: 800, color: 'var(--c-emerald)' }}>{totalRewardsRedeemed}</div>
-              <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-                Canjes en mostrador completados
-              </div>
+              <span className="stat-value">{totalRewardsRedeemed}</span>
+              <span className="stat-hint">Canjes en mostrador completados</span>
             </div>
 
             {/* KPI 4: Comercios Aliados */}
             <div
-              className="glass-panel"
+              className="stat stat-vino"
               onClick={() => {
                 setActiveTab('APPROVALS');
                 setApprovalSection('STORES');
                 setApprovalFilter('ALL');
               }}
-              style={{ padding: '18px', cursor: 'pointer', transition: 'all 0.15s ease' }}
+              style={{ cursor: 'pointer' }}
               title="Ver todas las tiendas aliadas"
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 800 }}>
-                  Comercios Aliados
-                </span>
-                <div style={{ width: '30px', height: '30px', borderRadius: '6px', background: '#F4FBF7', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                  <Store size={15} color="var(--c-primary)" />
+              <div className="stat-top">
+                <span className="stat-label">Comercios Aliados</span>
+                <div className="stat-icon">
+                  <Store size={16} />
                 </div>
               </div>
-              <div style={{ fontSize: '1.8rem', fontWeight: 800 }}>{totalStoresCount}</div>
-              <div style={{ fontSize: '0.74rem', color: 'var(--c-primary)', fontWeight: 700, marginTop: '2px', display: 'flex', alignItems: 'center', gap: '3px' }}>
+              <span className="stat-value">{totalStoresCount}</span>
+              <span className="stat-hint" style={{ color: '#70092B', fontWeight: 700 }}>
                 Ver tiendas registradas →
-              </div>
+              </span>
             </div>
           </div>
 
@@ -2300,6 +2656,280 @@ service cloud.firestore {
               </div>
             </div>
           </div>
+
+          {/* Gráficas de Ventas, Canjes y Actividad de Tiendas */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))', gap: '20px', marginTop: '20px' }}>
+            <BarChartCard
+              title="Ventas ($) y Canjes — Últimos 7 días"
+              subtitle="Evolución diaria de facturación USD frente a sellos y canjes en red"
+              data={adminAnalytics.salesAndRedemptions7Days}
+              primaryLabel="Ventas USD"
+              secondaryLabel="Sellos / Canjes"
+              showSecondary={true}
+              formatValue={(v) => `$${Number(v).toFixed(0)}`}
+            />
+
+            <DonutBreakdownCard
+              title="Gráfico de Canjes y Sellos"
+              subtitle="Distribución de sellos acreditados y premios entregados"
+              centerLabel="Movimientos"
+              segments={[
+                { label: 'Sellos acreditados', value: adminAnalytics.stampsCount, color: '#70092B' },
+                { label: 'Premios entregados', value: adminAnalytics.rewardsClaimedCount, color: '#10B981' },
+                { label: 'Canjes pendientes', value: adminAnalytics.pendingClaimsCount, color: '#F5B700' }
+              ]}
+            />
+          </div>
+
+          {/* Tiendas Más Activas vs. Tiendas Inactivas */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))', gap: '20px', marginTop: '20px' }}>
+            <HorizontalBarListCard
+              title="Tiendas Más Activas"
+              subtitle="Ranking por cantidad de ventas y sellos/canjes registrados"
+              items={adminAnalytics.activeStoresRanking}
+              barColor="#70092B"
+              formatMetric={(v) => `${v} op.`}
+              emptyText="Aún no hay operaciones registradas en las tiendas."
+            />
+
+            <HorizontalBarListCard
+              title="Tiendas Inactivas / Sin Movimiento"
+              subtitle="Locales con 0 operaciones o más de 15 días sin actividad"
+              items={adminAnalytics.inactiveStoresRanking}
+              barColor="#DC2626"
+              formatMetric={(_, item) => (item.opsCount === 0 ? '0 op.' : `${item.daysInactive}d sin uso`)}
+              emptyText="Todas las tiendas tienen actividad reciente."
+            />
+          </div>
+
+          {/* Clientes Recurrentes que no han venido */}
+          <div className="glass-panel" style={{ padding: '22px', marginTop: '20px', background: '#FFFFFF' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '12px' }}>
+              <div>
+                <h3 style={{ fontSize: '1.02rem', fontWeight: 800, margin: '0 0 2px', color: 'var(--text-main)' }}>
+                  Clientes Recurrentes que no han venido (≥10 días)
+                </h3>
+                <p style={{ fontSize: '0.76rem', color: 'var(--text-muted)', margin: 0 }}>
+                  Clientes frecuentes de la red que llevan 10 o más días sin registrar visita.
+                </p>
+              </div>
+              <span className="badge" style={{ background: adminAnalytics.absentRecurrentClients.length > 0 ? '#FEE2E2' : '#DCFCE7', color: adminAnalytics.absentRecurrentClients.length > 0 ? '#991B1B' : '#15803D', fontWeight: 800 }}>
+                {adminAnalytics.absentRecurrentClients.length} clientes ausentes
+              </span>
+            </div>
+
+            {adminAnalytics.absentRecurrentClients.length === 0 ? (
+              <div style={{ padding: '18px', textAlign: 'center', fontSize: '0.82rem', color: 'var(--text-muted)', background: 'var(--bg-surface-soft, #FDF7F9)', borderRadius: '10px' }}>
+                No hay clientes recurrentes ausentes por más de 10 días.
+              </div>
+            ) : (
+              <div className="custom-table-container">
+                <table className="custom-table">
+                  <thead>
+                    <tr>
+                      <th>Cliente</th>
+                      <th>Visitas</th>
+                      <th>Consumo Acum.</th>
+                      <th>Última Visita</th>
+                      <th>Días sin venir</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {adminAnalytics.absentRecurrentClients.slice(0, 10).map((c) => (
+                      <tr key={c.id}>
+                        <td style={{ fontWeight: 700 }}>{c.name}</td>
+                        <td>{c.visits}</td>
+                        <td style={{ fontWeight: 700, color: 'var(--c-primary)' }}>${c.totalSpentUsd.toFixed(2)}</td>
+                        <td style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>{c.lastVisitDate}</td>
+                        <td>
+                          <span style={{ fontSize: '0.72rem', fontWeight: 800, padding: '3px 8px', borderRadius: '99px', background: '#FEE2E2', color: '#991B1B' }}>
+                            {c.daysAbsent} días
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB: GASTOS OPERATIVOS DEL ADMIN */}
+      {activeTab === 'EXPENSES' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+          <div className="stat-grid">
+            <div className="stat stat-green">
+              <div className="stat-top">
+                <span className="stat-label">Ingresos por Comisiones</span>
+                <div className="stat-icon"><DollarSign size={16} /></div>
+              </div>
+              <span className="stat-value">${adminAnalytics.totalCommissionsCollectedUsd.toFixed(2)}</span>
+              <span className="stat-hint">Liquidaciones recibidas de tiendas</span>
+            </div>
+
+            <div className="stat stat-vino">
+              <div className="stat-top">
+                <span className="stat-label">Gastos Registrados</span>
+                <div className="stat-icon"><CreditCard size={16} /></div>
+              </div>
+              <span className="stat-value">${adminAnalytics.totalExpensesUsd.toFixed(2)}</span>
+              <span className="stat-hint">{adminExpenses.length} egresos registrados</span>
+            </div>
+
+            <div className="stat stat-gold">
+              <div className="stat-top">
+                <span className="stat-label">Balance Neto</span>
+                <div className="stat-icon"><TrendingUp size={16} /></div>
+              </div>
+              <span className="stat-value" style={{ color: adminAnalytics.netBalanceUsd >= 0 ? '#15803D' : '#DC2626' }}>
+                ${adminAnalytics.netBalanceUsd.toFixed(2)}
+              </span>
+              <span className="stat-hint">Ingresos menos gastos operativos</span>
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))', gap: '20px' }}>
+            {/* Formulario de Registro de Gasto */}
+            <form onSubmit={handleAddExpense} className="glass-panel" style={{ padding: '22px', background: '#FFFFFF' }}>
+              <h3 style={{ margin: '0 0 4px', fontSize: '1.02rem', fontWeight: 800 }}>Registrar Nuevo Gasto</h3>
+              <p style={{ margin: '0 0 14px', fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                Controla los egresos operativos de Fidely (servidores, publicidad, comisiones, campo).
+              </p>
+
+              <div className="form-group" style={{ marginBottom: '12px' }}>
+                <label className="form-label">Descripción / Concepto *</label>
+                <input
+                  type="text"
+                  className="form-input"
+                  placeholder="Ej. Pauta Instagram Caracas / Hosting Firebase"
+                  value={expenseForm.description}
+                  onChange={(e) => setExpenseForm((prev) => ({ ...prev, description: e.target.value }))}
+                  required
+                />
+              </div>
+
+              <div className="grid-form-2col" style={{ marginBottom: '12px' }}>
+                <div>
+                  <label className="form-label">Categoría</label>
+                  <select
+                    className="form-input"
+                    value={expenseForm.category}
+                    onChange={(e) => setExpenseForm((prev) => ({ ...prev, category: e.target.value }))}
+                  >
+                    <option value="Operación / Servidores">Operación / Servidores</option>
+                    <option value="Marketing / Publicidad">Marketing / Publicidad</option>
+                    <option value="Alianzas / Comisiones">Alianzas / Comisiones</option>
+                    <option value="Transporte / Campo">Transporte / Campo</option>
+                    <option value="Material Impreso / QR">Material Impreso / QR</option>
+                    <option value="Otro">Otro</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="form-label">Monto (USD) *</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    className="form-input"
+                    placeholder="0.00"
+                    value={expenseForm.amountUsd}
+                    onChange={(e) => setExpenseForm((prev) => ({ ...prev, amountUsd: e.target.value }))}
+                    required
+                  />
+                </div>
+              </div>
+
+              <div className="grid-form-2col" style={{ marginBottom: '16px' }}>
+                <div>
+                  <label className="form-label">Método de Pago</label>
+                  <select
+                    className="form-input"
+                    value={expenseForm.paymentMethod}
+                    onChange={(e) => setExpenseForm((prev) => ({ ...prev, paymentMethod: e.target.value }))}
+                  >
+                    <option value="Pago Móvil">Pago Móvil</option>
+                    <option value="Efectivo USD">Efectivo USD</option>
+                    <option value="Zelle / Tarjeta">Zelle / Tarjeta</option>
+                    <option value="Transferencia">Transferencia</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="form-label">Fecha</label>
+                  <input
+                    type="date"
+                    className="form-input"
+                    value={expenseForm.date}
+                    onChange={(e) => setExpenseForm((prev) => ({ ...prev, date: e.target.value }))}
+                  />
+                </div>
+              </div>
+
+              <button type="submit" disabled={isSavingExpense} className="btn btn-primary" style={{ width: '100%' }}>
+                <Plus size={16} />
+                <span>{isSavingExpense ? 'Guardando...' : 'Registrar Gasto'}</span>
+              </button>
+            </form>
+
+            {/* Gráfico de Gastos por Categoría */}
+            <HorizontalBarListCard
+              title="Gastos por Categoría"
+              subtitle="Distribución acumulada de egresos operativos"
+              items={adminAnalytics.expensesByCategory}
+              barColor="#70092B"
+              formatMetric={(v) => `$${Number(v).toFixed(2)}`}
+              emptyText="Aún no hay gastos registrados."
+            />
+          </div>
+
+          {/* Tabla de Gastos Registrados */}
+          <div className="glass-panel" style={{ padding: '22px', background: '#FFFFFF' }}>
+            <h3 style={{ margin: '0 0 12px', fontSize: '1.02rem', fontWeight: 800 }}>
+              Historial de Gastos ({adminExpenses.length})
+            </h3>
+            {adminExpenses.length === 0 ? (
+              <div style={{ padding: '20px', textAlign: 'center', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                No has registrado gastos todavía.
+              </div>
+            ) : (
+              <div className="custom-table-container">
+                <table className="custom-table">
+                  <thead>
+                    <tr>
+                      <th>Fecha</th>
+                      <th>Concepto</th>
+                      <th>Categoría</th>
+                      <th>Método</th>
+                      <th>Monto</th>
+                      <th>Acción</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {adminExpenses.map((exp) => (
+                      <tr key={exp.id}>
+                        <td style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>{exp.date}</td>
+                        <td style={{ fontWeight: 700 }}>{exp.description}</td>
+                        <td><span className="badge">{exp.category}</span></td>
+                        <td style={{ fontSize: '0.78rem' }}>{exp.paymentMethod}</td>
+                        <td style={{ fontWeight: 800, color: '#DC2626' }}>-${Number(exp.amountUsd || 0).toFixed(2)}</td>
+                        <td>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => handleDeleteExpense(exp.id)}
+                            title="Eliminar gasto"
+                          >
+                            <Trash2 size={13} color="#DC2626" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -2311,16 +2941,28 @@ service cloud.firestore {
               <h2 style={{ fontSize: '1.2rem', fontWeight: 800 }}>Gestión de Clientes</h2>
             </div>
 
-            <div className="admin-search-wrapper">
-              <Search size={15} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dim)' }} />
-              <input
-                type="text"
-                className="form-input"
-                placeholder="Buscar cliente..."
-                value={clientSearch}
-                onChange={(e) => setClientSearch(e.target.value)}
-                style={{ paddingLeft: '32px' }}
-              />
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={handleGrantWelcomeStampsToAll}
+                title="Acreditar los 2 primeros sellos de regalo en Firestore a todas las tarjetas sin canje previo"
+              >
+                <Sparkles size={14} color="#70092B" />
+                <span>+2 Sellos Iniciales a Todos</span>
+              </button>
+
+              <div className="admin-search-wrapper">
+                <Search size={15} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dim)' }} />
+                <input
+                  type="text"
+                  className="form-input"
+                  placeholder="Buscar cliente..."
+                  value={clientSearch}
+                  onChange={(e) => setClientSearch(e.target.value)}
+                  style={{ paddingLeft: '32px' }}
+                />
+              </div>
             </div>
           </div>
 
@@ -2634,7 +3276,7 @@ service cloud.firestore {
               .admin-payments-filter-pills {
                 display: flex;
                 gap: 4px;
-                background: #FAF8F5;
+                background: #F8FAFC;
                 padding: 4px;
                 border-radius: 10px;
                 border: 1px solid var(--border-subtle);
@@ -2902,7 +3544,7 @@ service cloud.firestore {
 
                       {/* Bloque Informativo del Pago */}
                       <div style={{
-                        background: isPending ? 'rgba(254, 243, 199, 0.45)' : '#FAF8F5',
+                        background: isPending ? 'rgba(254, 243, 199, 0.45)' : '#F8FAFC',
                         border: '1px solid #EDE2D5',
                         borderRadius: '10px',
                         padding: '10px 12px',
@@ -3076,7 +3718,7 @@ service cloud.firestore {
                           <td>
                             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                               <code style={{
-                                background: '#FAF8F5',
+                                background: '#F8FAFC',
                                 border: '1px solid #EDE2D5',
                                 padding: '3px 8px',
                                 borderRadius: '6px',
@@ -3356,54 +3998,33 @@ service cloud.firestore {
 
         return (
           <div className="glass-panel" style={{ padding: '24px' }}>
-            {/* Top KPI Cards */}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 160px), 1fr))', gap: '14px', marginBottom: '22px' }}>
-              <div className="card-kpi" style={{ borderLeft: '4px solid #F59E0B' }}>
-                <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', fontWeight: 800, textTransform: 'uppercase' }}>
-                  Tiendas por Aprobar
+            {/* Top KPI Cards (StatGrid pastel estilo Avícola-Coste) */}
+            <div className="stat-grid">
+              <div className="stat stat-gold">
+                <div className="stat-top">
+                  <span className="stat-label">Tiendas por Aprobar</span>
+                  <div className="stat-icon"><Store size={16} /></div>
                 </div>
-                <div style={{ fontSize: '1.6rem', fontWeight: 900, color: '#B45309', marginTop: '4px' }}>
-                  {pendingStores.length}
-                </div>
-                <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-                  Esperando validación comercial
-                </div>
+                <span className="stat-value">{pendingStores.length}</span>
+                <span className="stat-hint">Esperando validación</span>
               </div>
 
-              <div className="card-kpi" style={{ borderLeft: '4px solid #DE8B76' }}>
-                <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', fontWeight: 800, textTransform: 'uppercase' }}>
-                  Clientes por Aprobar
+              <div className="stat stat-green">
+                <div className="stat-top">
+                  <span className="stat-label">Tiendas Activas</span>
+                  <div className="stat-icon"><CheckCircle2 size={16} /></div>
                 </div>
-                <div style={{ fontSize: '1.6rem', fontWeight: 900, color: 'var(--c-primary)', marginTop: '4px' }}>
-                  {pendingClients.length}
-                </div>
-                <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-                  Clientes en lista de espera
-                </div>
+                <span className="stat-value">{stores.filter(s => s.status === 'APROBADO' || !s.status).length}</span>
+                <span className="stat-hint">Operando en POS</span>
               </div>
 
-              <div className="card-kpi" style={{ borderLeft: '4px solid #10B981' }}>
-                <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', fontWeight: 800, textTransform: 'uppercase' }}>
-                  Tiendas Aprobadas
+              <div className="stat stat-blue">
+                <div className="stat-top">
+                  <span className="stat-label">Clientes Activos</span>
+                  <div className="stat-icon"><Award size={16} /></div>
                 </div>
-                <div style={{ fontSize: '1.6rem', fontWeight: 900, color: '#047857', marginTop: '4px' }}>
-                  {stores.filter(s => s.status === 'APROBADO' || !s.status).length}
-                </div>
-                <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-                  Operando en terminales POS
-                </div>
-              </div>
-
-              <div className="card-kpi" style={{ borderLeft: '4px solid #3B82F6' }}>
-                <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', fontWeight: 800, textTransform: 'uppercase' }}>
-                  Clientes Aprobados
-                </div>
-                <div style={{ fontSize: '1.6rem', fontWeight: 900, color: '#1D4ED8', marginTop: '4px' }}>
-                  {clients.filter(c => c.status === 'APROBADO' || c.status === 'ACTIVO' || !c.status).length}
-                </div>
-                <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-                  Acumulando y canjeando saldo
-                </div>
+                <span className="stat-value">{clients.filter(c => c.status === 'APROBADO' || c.status === 'ACTIVO' || !c.status).length}</span>
+                <span className="stat-hint">Fidelizados en red</span>
               </div>
             </div>
 
@@ -3429,7 +4050,7 @@ service cloud.firestore {
                     fontSize: '0.86rem',
                     fontWeight: 800,
                     borderRadius: '12px',
-                    background: approvalSection === 'STORES' ? 'var(--c-primary)' : '#FAF8F5',
+                    background: approvalSection === 'STORES' ? 'var(--c-primary)' : '#F8FAFC',
                     color: approvalSection === 'STORES' ? '#FFFFFF' : 'var(--text-main)',
                     border: '1.5px solid var(--border-subtle)',
                     display: 'flex',
@@ -3462,7 +4083,7 @@ service cloud.firestore {
                     fontSize: '0.86rem',
                     fontWeight: 800,
                     borderRadius: '12px',
-                    background: approvalSection === 'CLIENTS' ? 'var(--c-primary)' : '#FAF8F5',
+                    background: approvalSection === 'CLIENTS' ? 'var(--c-primary)' : '#F8FAFC',
                     color: approvalSection === 'CLIENTS' ? '#FFFFFF' : 'var(--text-main)',
                     border: '1.5px solid var(--border-subtle)',
                     display: 'flex',
@@ -3472,24 +4093,12 @@ service cloud.firestore {
                 >
                   <Users size={16} />
                   <span>Clientes ({clients.length})</span>
-                  {pendingClients.length > 0 && (
-                    <span style={{
-                      background: '#DE8B76',
-                      color: '#FFFFFF',
-                      fontSize: '0.66rem',
-                      fontWeight: 800,
-                      padding: '2px 6px',
-                      borderRadius: '8px'
-                    }}>
-                      {pendingClients.length}
-                    </span>
-                  )}
                 </button>
               </div>
 
               {/* Status Filter & Search */}
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', gap: '4px', background: '#FAF8F5', padding: '3px', borderRadius: '10px', border: '1px solid var(--border-subtle)', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', gap: '4px', background: '#F8FAFC', padding: '3px', borderRadius: '10px', border: '1px solid var(--border-subtle)', flexWrap: 'wrap' }}>
                   {(approvalSection === 'STORES' ? [
                     { id: 'ALL', label: `Todas (${stores.length})` },
                     { id: 'TRIAL', label: `🎁 En Prueba (${storeTrialCount})` },
@@ -3551,57 +4160,43 @@ service cloud.firestore {
                           prompt('Copia este enlace directo para registrar comercios:', directUrl);
                         }
                       }}
-                      className="btn"
-                      style={{
-                        padding: '6px 14px',
-                        fontSize: '0.78rem',
-                        fontWeight: 700,
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                        background: 'linear-gradient(135deg, #1E293B 0%, #0F172A 100%)',
-                        color: '#FFFFFF',
-                        border: 'none',
-                        borderRadius: '8px',
-                        cursor: 'pointer',
-                        boxShadow: '0 2px 8px rgba(15, 23, 42, 0.2)'
-                      }}
+                      className="btn btn-secondary btn-sm"
                       title="Copiar enlace directo para registrar nuevos comercios"
                     >
-                      <Copy size={13} color="#38BDF8" />
-                      <span>🔗 Link Registro Tiendas</span>
+                      <Copy size={14} color="#70092B" />
+                      <span>Copiar Link Registro</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setShowStoresMapModal(true)}
-                      className="btn"
-                      style={{
-                        padding: '6px 14px',
-                        fontSize: '0.78rem',
-                        fontWeight: 700,
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                        background: 'linear-gradient(135deg, #0F766E 0%, #0D9488 100%)',
-                        color: '#FFFFFF',
-                        border: 'none',
-                        borderRadius: '8px',
-                        cursor: 'pointer',
-                        boxShadow: '0 2px 8px rgba(13, 148, 136, 0.25)'
-                      }}
+                      className="btn btn-secondary btn-sm"
                       title="Abrir mapa interactivo de Google Maps con las ubicaciones de todos los comercios"
                     >
-                      <MapPin size={14} />
-                      <span>🗺️ Ver Mapa de Tiendas</span>
+                      <MapPin size={14} color="#70092B" />
+                      <span>Ver Mapa</span>
                     </button>
                     <button
                       type="button"
                       onClick={handleOpenNewStore}
-                      className="btn btn-primary"
-                      style={{ padding: '6px 12px', fontSize: '0.78rem', display: 'flex', alignItems: 'center', gap: '5px' }}
+                      className="btn btn-primary btn-sm"
                     >
                       <Plus size={14} />
-                      <span>+ Nueva Tienda</span>
+                      <span>Nueva Tienda</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        setActiveTab('RULES');
+                        setTimeout(() => {
+                          const el = document.getElementById('category-commission-rates');
+                          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        }, 120);
+                      }}
+                      title="Configurar el % de cobro diferenciado por cada rubro o categoría"
+                    >
+                      <Sliders size={14} color="#70092B" />
+                      <span>% por Rubro</span>
                     </button>
                   </div>
                 )}
@@ -3611,292 +4206,6 @@ service cloud.firestore {
             {/* SECTION 1: STORES TABLE */}
             {approvalSection === 'STORES' && (
               <div>
-                {/* BANNER INVITACIÓN DIRECTA DE COMERCIOS */}
-                <div style={{
-                  background: 'linear-gradient(135deg, #F0FDF4 0%, #DCFCE7 100%)',
-                  border: '1.5px solid #86EFAC',
-                  borderRadius: '14px',
-                  padding: '14px 18px',
-                  marginBottom: '16px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: '12px',
-                  boxShadow: '0 2px 10px rgba(16, 185, 129, 0.08)'
-                }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: '260px', flex: 1 }}>
-                    <div style={{
-                      width: '42px',
-                      height: '42px',
-                      borderRadius: '12px',
-                      background: 'linear-gradient(135deg, #059669 0%, #10B981 100%)',
-                      color: '#FFFFFF',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      flexShrink: 0,
-                      boxShadow: '0 4px 12px rgba(16, 185, 129, 0.25)'
-                    }}>
-                      <Store size={22} />
-                    </div>
-                    <div>
-                      <div style={{ fontSize: '0.88rem', fontWeight: 800, color: '#064E3B', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                        <span>Enlace de Registro Directo para Nuevos Comercios</span>
-                        <span style={{ fontSize: '0.66rem', background: '#059669', color: '#FFFFFF', padding: '2px 8px', borderRadius: '12px', fontWeight: 800, letterSpacing: '0.04em' }}>DIRECTO AL FORMULARIO</span>
-                      </div>
-                      <div style={{ fontSize: '0.75rem', color: '#047857', marginTop: '3px', lineHeight: 1.4 }}>
-                        Envía este link a las tiendas interesadas para que creen su cuenta y activen su terminal POS inmediatamente sin pasar por el portal general.
-                      </div>
-                    </div>
-                  </div>
-
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                    <div style={{
-                      background: '#FFFFFF',
-                      border: '1px solid #A7F3D0',
-                      borderRadius: '8px',
-                      padding: '7px 12px',
-                      fontSize: '0.76rem',
-                      fontFamily: 'monospace',
-                      fontWeight: 700,
-                      color: '#065F46',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '6px'
-                    }}>
-                      <span>{window.location.origin}/?registro=tienda</span>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const directUrl = `${window.location.origin}/?registro=tienda`;
-                        if (navigator.clipboard && navigator.clipboard.writeText) {
-                          navigator.clipboard.writeText(directUrl);
-                          onNotify('📋 ¡Enlace copiado al portapapeles! Listo para pegar y enviar a la tienda.', 'success');
-                        } else {
-                          prompt('Copia este enlace directo para registrar tiendas:', directUrl);
-                        }
-                      }}
-                      className="btn"
-                      style={{
-                        padding: '7px 14px',
-                        fontSize: '0.76rem',
-                        fontWeight: 700,
-                        background: '#059669',
-                        color: '#FFFFFF',
-                        border: 'none',
-                        borderRadius: '8px',
-                        cursor: 'pointer',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                        boxShadow: '0 2px 6px rgba(5, 150, 105, 0.25)'
-                      }}
-                      title="Copiar enlace directo al portapapeles"
-                    >
-                      <Copy size={13} />
-                      <span>Copiar Link</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const directUrl = `${window.location.origin}/?registro=tienda`;
-                        const text = `¡Hola! Te invito a registrar tu comercio en fidely CLUB para comenzar a fidelizar a tus clientes con tu propia tarjeta digital de sellos y terminal POS en mostrador: ${directUrl}`;
-                        window.open(`https://api.whatsapp.com/send?text=${encodeURIComponent(text)}`, '_blank');
-                      }}
-                      className="btn"
-                      style={{
-                        padding: '7px 14px',
-                        fontSize: '0.76rem',
-                        fontWeight: 700,
-                        background: '#16A34A',
-                        color: '#FFFFFF',
-                        border: 'none',
-                        borderRadius: '8px',
-                        cursor: 'pointer',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                        boxShadow: '0 2px 6px rgba(22, 163, 74, 0.25)'
-                      }}
-                      title="Compartir por WhatsApp directamente a los comercios"
-                    >
-                      <MessageCircle size={13} />
-                      <span>Enviar por WhatsApp</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        window.open(`${window.location.origin}/?registro=tienda`, '_blank');
-                      }}
-                      className="btn"
-                      style={{
-                        padding: '7px 12px',
-                        fontSize: '0.76rem',
-                        fontWeight: 700,
-                        background: '#FFFFFF',
-                        color: '#065F46',
-                        border: '1px solid #A7F3D0',
-                        borderRadius: '8px',
-                        cursor: 'pointer',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '5px'
-                      }}
-                      title="Abrir formulario en nueva pestaña para probarlo"
-                    >
-                      <ExternalLink size={13} />
-                      <span>Probar Formulario</span>
-                    </button>
-                  </div>
-                </div>
-                {/* BANNER DE RESUMEN DE ESTADO DE MEMBRESÍAS & ACCESO AL PANEL */}
-                <div style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
-                  gap: '10px',
-                  marginBottom: '14px'
-                }}>
-                  <div
-                    onClick={() => setApprovalFilter(approvalFilter === 'TRIAL' ? 'ALL' : 'TRIAL')}
-                    style={{
-                      background: approvalFilter === 'TRIAL' ? '#FEF3C7' : '#FFFFFF',
-                      border: approvalFilter === 'TRIAL' ? '2px solid #F59E0B' : '1px solid #E2E8F0',
-                      borderRadius: '12px',
-                      padding: '12px 14px',
-                      cursor: 'pointer',
-                      boxShadow: '0 1px 3px rgba(0,0,0,0.05)',
-                      transition: 'all 0.15s ease'
-                    }}
-                    title="Haz clic para filtrar solo tiendas en prueba gratuita"
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <span style={{ fontSize: '0.72rem', fontWeight: 800, color: '#92400E' }}>🎁 EN PRUEBA GRATIS</span>
-                      <span style={{ fontSize: '1.25rem', fontWeight: 900, color: '#B45309' }}>{storeTrialCount}</span>
-                    </div>
-                    <div style={{ fontSize: '0.68rem', color: '#78350F', marginTop: '4px', fontWeight: 600 }}>
-                      🟢 Acceso total (días restantes activos)
-                    </div>
-                  </div>
-
-                  <div
-                    onClick={() => setApprovalFilter(approvalFilter === 'ACTIVE' ? 'ALL' : 'ACTIVE')}
-                    style={{
-                      background: approvalFilter === 'ACTIVE' ? '#DCFCE7' : '#FFFFFF',
-                      border: approvalFilter === 'ACTIVE' ? '2px solid #10B981' : '1px solid #E2E8F0',
-                      borderRadius: '12px',
-                      padding: '12px 14px',
-                      cursor: 'pointer',
-                      boxShadow: '0 1px 3px rgba(0,0,0,0.05)',
-                      transition: 'all 0.15s ease'
-                    }}
-                    title="Haz clic para filtrar solo tiendas con membresía activa pagada"
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <span style={{ fontSize: '0.72rem', fontWeight: 800, color: '#166534' }}>⭐ MEMBRESÍAS PAGADAS</span>
-                      <span style={{ fontSize: '1.25rem', fontWeight: 900, color: '#15803D' }}>{storePaidCount}</span>
-                    </div>
-                    <div style={{ fontSize: '0.68rem', color: '#14532D', marginTop: '4px', fontWeight: 600 }}>
-                      🟢 Acceso total ($5 BCV al día)
-                    </div>
-                  </div>
-
-                  <div
-                    onClick={() => setApprovalFilter(approvalFilter === 'BLOCKED' ? 'ALL' : 'BLOCKED')}
-                    style={{
-                      background: approvalFilter === 'BLOCKED' ? '#FEE2E2' : '#FFFFFF',
-                      border: approvalFilter === 'BLOCKED' ? '2px solid #EF4444' : '1px solid #FECACA',
-                      borderRadius: '12px',
-                      padding: '12px 14px',
-                      cursor: 'pointer',
-                      boxShadow: '0 1px 3px rgba(0,0,0,0.05)',
-                      transition: 'all 0.15s ease'
-                    }}
-                    title="Haz clic para filtrar tiendas bloqueadas o que requieren pago para operar"
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <span style={{ fontSize: '0.72rem', fontWeight: 800, color: '#991B1B' }}>🔴 SIN ACCESO (PAGO REQ.)</span>
-                      <span style={{ fontSize: '1.25rem', fontWeight: 900, color: '#DC2626' }}>{storeBlockedCount}</span>
-                    </div>
-                    <div style={{ fontSize: '0.68rem', color: '#7F1D1D', marginTop: '4px', fontWeight: 600 }}>
-                      ⚠️ Terminal POS bloqueado (Sin membresía)
-                    </div>
-                  </div>
-
-                  <div
-                    onClick={() => setApprovalFilter(approvalFilter === 'EXEMPT' ? 'ALL' : 'EXEMPT')}
-                    style={{
-                      background: approvalFilter === 'EXEMPT' ? '#DBEAFE' : '#FFFFFF',
-                      border: approvalFilter === 'EXEMPT' ? '2px solid #3B82F6' : '1px solid #E2E8F0',
-                      borderRadius: '12px',
-                      padding: '12px 14px',
-                      cursor: 'pointer',
-                      boxShadow: '0 1px 3px rgba(0,0,0,0.05)',
-                      transition: 'all 0.15s ease'
-                    }}
-                    title="Haz clic para filtrar tiendas con cortesía o exención"
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <span style={{ fontSize: '0.72rem', fontWeight: 800, color: '#1E40AF' }}>🛡️ EXENTAS (CORTESÍA)</span>
-                      <span style={{ fontSize: '1.25rem', fontWeight: 900, color: '#2563EB' }}>{storeExemptCount}</span>
-                    </div>
-                    <div style={{ fontSize: '0.68rem', color: '#1E3A8A', marginTop: '4px', fontWeight: 600 }}>
-                      🟢 Acceso permanente concedido por Admin
-                    </div>
-                  </div>
-
-                  {storePendingPaymentsCount > 0 && (
-                    <div
-                      onClick={() => setApprovalFilter(approvalFilter === 'PAYMENTS' ? 'ALL' : 'PAYMENTS')}
-                      style={{
-                        background: approvalFilter === 'PAYMENTS' ? '#FEF3C7' : '#FFFBEB',
-                        border: '2px solid #F59E0B',
-                        borderRadius: '12px',
-                        padding: '12px 14px',
-                        cursor: 'pointer',
-                        boxShadow: '0 1px 3px rgba(0,0,0,0.05)',
-                        transition: 'all 0.15s ease'
-                      }}
-                      title="Haz clic para filtrar tiendas con pagos reportados por validar"
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <span style={{ fontSize: '0.72rem', fontWeight: 800, color: '#B45309' }}>⏳ PAGOS POR VALIDAR</span>
-                        <span style={{ fontSize: '1.25rem', fontWeight: 900, color: '#D97706' }}>{storePendingPaymentsCount}</span>
-                      </div>
-                      <div style={{ fontSize: '0.68rem', color: '#92400E', marginTop: '4px', fontWeight: 600 }}>
-                        💳 Comprobantes esperando verificación
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                <div style={{
-                  padding: '10px 14px',
-                  marginBottom: '14px',
-                  borderRadius: '12px',
-                  background: 'linear-gradient(135deg, rgba(240, 253, 244, 0.9) 0%, rgba(220, 252, 231, 0.6) 100%)',
-                  border: '1px solid #BBF7D0',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: '8px'
-                }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span style={{ fontSize: '1.1rem' }}>⚙️</span>
-                    <span style={{ fontSize: '0.78rem', color: '#166534', fontWeight: 600 }}>
-                      <strong>Control Individual por Tienda:</strong> La configuración de porcentaje NO es global. El Administrador decide tienda por tienda activando el <strong>"Permiso Tienda"</strong> (🟢 Activado) para permitirle modificar su % en su POS, o manteniéndolo bloqueado (🔒 Desactivado).
-                    </span>
-                  </div>
-                  <span style={{ fontSize: '0.72rem', background: '#FFFFFF', padding: '3px 8px', borderRadius: '6px', border: '1px solid #86EFAC', color: '#15803D', fontWeight: 700 }}>
-                    Base Oficial: 5.0%
-                  </span>
-                </div>
-
                 {/* Barra de utilidades: contador y toggle expandir/colapsar */}
                 <div style={{
                   display: 'flex',
@@ -4018,7 +4327,7 @@ service cloud.firestore {
                                     color: 'var(--text-dim)',
                                     fontFamily: 'monospace',
                                     fontWeight: 700,
-                                    background: '#FAF8F5',
+                                    background: '#F8FAFC',
                                     border: '1px solid #EAE3D9',
                                     padding: '1px 6px',
                                     borderRadius: '6px'
@@ -4118,7 +4427,7 @@ service cloud.firestore {
                                     alignItems: 'center',
                                     gap: '5px',
                                     fontWeight: 800,
-                                    background: (st.hasMobileApp || st.fcmToken) ? '#ECFDF5' : '#FAF8F5',
+                                    background: (st.hasMobileApp || st.fcmToken) ? '#ECFDF5' : '#F8FAFC',
                                     color: (st.hasMobileApp || st.fcmToken) ? '#065F46' : 'var(--text-main)',
                                     border: (st.hasMobileApp || st.fcmToken) ? '1px solid #A7F3D0' : '1px solid var(--border-subtle)',
                                     borderRadius: '8px'
@@ -4146,7 +4455,7 @@ service cloud.firestore {
                                   type="button"
                                   onClick={() => toggleStoreExpand(st.id)}
                                   style={{
-                                    background: isExpanded ? 'var(--c-primary)' : '#FAF8F5',
+                                    background: isExpanded ? 'var(--c-primary)' : '#F8FAFC',
                                     color: isExpanded ? '#FFFFFF' : 'var(--text-main)',
                                     border: '1px solid var(--border-subtle)',
                                     borderRadius: '8px',
@@ -4267,7 +4576,7 @@ service cloud.firestore {
                                 </span>
                               ) : (
                                 <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#15803D', background: '#DCFCE7', padding: '3px 8px', borderRadius: '6px', border: '1px solid #BBF7D0' }} title="Sin comisiones pendientes por liquidar">
-                                  ✅ $0.00 Al día ({sub.commissionPercent}%/canje)
+                                  ✅ $0.00 Al día ({sub.commissionPercent}%/canje{sub.commissionSource === 'STORE' ? ' • Fijo' : ''})
                                 </span>
                               )}
 
@@ -4431,7 +4740,7 @@ service cloud.firestore {
                                       alignItems: 'center',
                                       justifyContent: 'space-between',
                                       marginTop: '4px',
-                                      background: '#FAF8F5',
+                                      background: '#F8FAFC',
                                       padding: '8px 12px',
                                       borderRadius: '8px',
                                       border: '1px solid #EAE3D9'
@@ -5288,7 +5597,7 @@ service cloud.firestore {
                               fontSize: '0.7rem',
                               background: isStoreExclusive ? '#FBF5F2' : '#F8F9FA',
                               color: isStoreExclusive ? 'var(--c-primary)' : 'var(--text-muted)',
-                              border: isStoreExclusive ? '1px solid #EEDCD5' : '1px solid #E9ECEF'
+                              border: isStoreExclusive ? '1px solid #E2E8F0' : '1px solid #E9ECEF'
                             }}
                           >
                             {isStoreExclusive ? `📍 Exclusivo: ${reward.createdStoreName || 'Tienda'}` : '🏢 Red Global fidely'}
@@ -5407,7 +5716,7 @@ service cloud.firestore {
 
             {/* KPI Cards */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '12px' }}>
-              <div style={{ background: '#FAF8F5', border: '1px solid #EBE4DC', borderRadius: '14px', padding: '14px' }}>
+              <div style={{ background: '#F8FAFC', border: '1px solid #EBE4DC', borderRadius: '14px', padding: '14px' }}>
                 <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 800, textTransform: 'uppercase' }}>
                   Total Promociones
                 </div>
@@ -5611,7 +5920,7 @@ service cloud.firestore {
                     {/* Header de la Tarjeta con Comercio y Estado */}
                     <div style={{
                       padding: '14px 16px',
-                      background: isActive ? 'linear-gradient(135deg, #F0FDF4 0%, #FFFFFF 100%)' : '#FAF8F5',
+                      background: isActive ? 'linear-gradient(135deg, #F0FDF4 0%, #FFFFFF 100%)' : '#F8FAFC',
                       borderBottom: '1px solid var(--border-subtle)',
                       display: 'flex',
                       alignItems: 'center',
@@ -5682,7 +5991,7 @@ service cloud.firestore {
                       )}
 
                       {/* Progreso de Cupones / Stock */}
-                      <div style={{ background: '#FAF8F5', borderRadius: '10px', padding: '10px 12px', border: '1px solid #EDE6DD' }}>
+                      <div style={{ background: '#F8FAFC', borderRadius: '10px', padding: '10px 12px', border: '1px solid #EDE6DD' }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.74rem', marginBottom: '4px' }}>
                           <span style={{ fontWeight: 700, color: 'var(--text-main)' }}>
                             🎟️ Cupones Reclamados:
@@ -5723,7 +6032,7 @@ service cloud.firestore {
                     {/* Barra de Acciones de la Tarjeta */}
                     <div style={{
                       padding: '10px 16px',
-                      background: '#FAF8F5',
+                      background: '#F8FAFC',
                       borderTop: '1px solid var(--border-subtle)',
                       display: 'flex',
                       alignItems: 'center',
@@ -5846,14 +6155,15 @@ service cloud.firestore {
               </div>
 
               <div className="form-group">
-                <label className="form-label">Meta de Sellos por Defecto (RN-03)</label>
+                <label className="form-label">Meta de Sellos por Defecto (Máx. {MAX_STAMPS_PER_CARD})</label>
                 <input
                   type="number"
                   step="1"
-                  min="1"
+                  min="3"
+                  max={MAX_STAMPS_PER_CARD}
                   className="form-input"
                   value={configForm.defaultStampsTarget ?? 6}
-                  onChange={(e) => setConfigForm({ ...configForm, defaultStampsTarget: e.target.value })}
+                  onChange={(e) => setConfigForm({ ...configForm, defaultStampsTarget: Math.min(MAX_STAMPS_PER_CARD, Math.max(3, parseInt(e.target.value, 10) || 6)) })}
                   required
                 />
               </div>
@@ -5977,7 +6287,7 @@ service cloud.firestore {
                   width: '36px',
                   height: '36px',
                   borderRadius: '10px',
-                  background: 'linear-gradient(135deg, #70092B 0%, #B85D43 100%)',
+                  background: 'linear-gradient(135deg, #70092B 0%, #8E153D 100%)',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
@@ -6016,7 +6326,7 @@ service cloud.firestore {
                         fontWeight: 800,
                         cursor: 'pointer',
                         border: !configForm.unlimitedPushPerStore ? '2px solid var(--c-primary)' : '1px solid var(--border-subtle)',
-                        background: !configForm.unlimitedPushPerStore ? 'var(--c-secondary-soft)' : '#FAF8F5',
+                        background: !configForm.unlimitedPushPerStore ? 'var(--c-secondary-soft)' : '#F8FAFC',
                         color: !configForm.unlimitedPushPerStore ? 'var(--c-primary)' : 'var(--text-muted)'
                       }}
                     >
@@ -6032,7 +6342,7 @@ service cloud.firestore {
                         fontWeight: 800,
                         cursor: 'pointer',
                         border: configForm.unlimitedPushPerStore ? '2px solid var(--c-primary)' : '1px solid var(--border-subtle)',
-                        background: configForm.unlimitedPushPerStore ? 'var(--c-secondary-soft)' : '#FAF8F5',
+                        background: configForm.unlimitedPushPerStore ? 'var(--c-secondary-soft)' : '#F8FAFC',
                         color: configForm.unlimitedPushPerStore ? 'var(--c-primary)' : 'var(--text-muted)'
                       }}
                     >
@@ -6078,7 +6388,7 @@ service cloud.firestore {
                         fontWeight: 800,
                         cursor: 'pointer',
                         border: !configForm.unlimitedRecipientsPerPush ? '2px solid var(--c-primary)' : '1px solid var(--border-subtle)',
-                        background: !configForm.unlimitedRecipientsPerPush ? 'var(--c-secondary-soft)' : '#FAF8F5',
+                        background: !configForm.unlimitedRecipientsPerPush ? 'var(--c-secondary-soft)' : '#F8FAFC',
                         color: !configForm.unlimitedRecipientsPerPush ? 'var(--c-primary)' : 'var(--text-muted)'
                       }}
                     >
@@ -6094,7 +6404,7 @@ service cloud.firestore {
                         fontWeight: 800,
                         cursor: 'pointer',
                         border: configForm.unlimitedRecipientsPerPush ? '2px solid var(--c-primary)' : '1px solid var(--border-subtle)',
-                        background: configForm.unlimitedRecipientsPerPush ? 'var(--c-secondary-soft)' : '#FAF8F5',
+                        background: configForm.unlimitedRecipientsPerPush ? 'var(--c-secondary-soft)' : '#F8FAFC',
                         color: configForm.unlimitedRecipientsPerPush ? 'var(--c-primary)' : 'var(--text-muted)'
                       }}
                     >
@@ -6140,7 +6450,7 @@ service cloud.firestore {
                         fontWeight: 800,
                         cursor: 'pointer',
                         border: configForm.allowPushResend !== false ? '2px solid var(--c-primary)' : '1px solid var(--border-subtle)',
-                        background: configForm.allowPushResend !== false ? 'var(--c-secondary-soft)' : '#FAF8F5',
+                        background: configForm.allowPushResend !== false ? 'var(--c-secondary-soft)' : '#F8FAFC',
                         color: configForm.allowPushResend !== false ? 'var(--c-primary)' : 'var(--text-muted)'
                       }}
                     >
@@ -6156,7 +6466,7 @@ service cloud.firestore {
                         fontWeight: 800,
                         cursor: 'pointer',
                         border: configForm.allowPushResend === false ? '2px solid var(--c-primary)' : '1px solid var(--border-subtle)',
-                        background: configForm.allowPushResend === false ? 'var(--c-secondary-soft)' : '#FAF8F5',
+                        background: configForm.allowPushResend === false ? 'var(--c-secondary-soft)' : '#F8FAFC',
                         color: configForm.allowPushResend === false ? 'var(--c-primary)' : 'var(--text-muted)'
                       }}
                     >
@@ -6259,7 +6569,7 @@ service cloud.firestore {
                           alignItems: 'center',
                           gap: '2px',
                           border: isSelected ? '2px solid #D97706' : '1px solid var(--border-subtle)',
-                          background: isSelected ? '#FEF3C7' : '#FAF8F5',
+                          background: isSelected ? '#FEF3C7' : '#F8FAFC',
                           color: isSelected ? '#92400E' : 'var(--text-main)',
                           transition: 'all 0.15s ease'
                         }}
@@ -6325,7 +6635,7 @@ service cloud.firestore {
                       max="50"
                       className="form-input"
                       style={{ paddingRight: '32px', fontWeight: 800, fontSize: '1rem' }}
-                      value={configForm.redemptionCommissionPercent ?? 5.0}
+                      value={configForm.redemptionCommissionPercent ?? 4.0}
                       onChange={(e) => setConfigForm(prev => ({ ...prev, redemptionCommissionPercent: e.target.value }))}
                       required
                     />
@@ -6374,6 +6684,76 @@ service cloud.firestore {
                   <span style={{ fontSize: '0.70rem', color: 'var(--text-muted)', marginTop: '4px', display: 'block' }}>
                     Número con código de país sin '+' al que la tienda envía el comprobante.
                   </span>
+                </div>
+              </div>
+
+              {/* 2b. Tarifas Diferenciadas por Rubro / Categoría */}
+              <div id="category-commission-rates" style={{ background: '#FFFFFF', padding: '16px', borderRadius: '12px', border: '1px solid var(--border-subtle)', marginBottom: '14px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', marginBottom: '10px' }}>
+                  <div>
+                    <div style={{ fontWeight: 800, fontSize: '0.9rem', color: 'var(--text-main)' }}>
+                      % de Cobro Diferenciado por Rubro o Categoría
+                    </div>
+                    <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginTop: '2px' }}>
+                      Ajusta el % según margen y ticket del comercio (ej. Heladería 4.5% vs. Ropa 2.5% o Electrónica 1.5%). Cada tienda hereda su rubro salvo que le fijes un % individual.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setConfigForm(prev => ({ ...prev, categoryCommissionRates: { ...DEFAULT_CATEGORY_COMMISSION_RATES } }))}
+                  >
+                    Restaurar sugeridos
+                  </button>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(225px, 1fr))', gap: '8px' }}>
+                  {Object.keys(DEFAULT_CATEGORY_COMMISSION_RATES).map((cat) => {
+                    const currentVal = configForm.categoryCommissionRates?.[cat] ?? DEFAULT_CATEGORY_COMMISSION_RATES[cat];
+                    return (
+                      <div
+                        key={cat}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '8px',
+                          padding: '8px 10px',
+                          borderRadius: '10px',
+                          background: 'var(--bg-surface-soft, #FDF7F9)',
+                          border: '1px solid var(--border-subtle)'
+                        }}
+                      >
+                        <span style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-main)', lineHeight: 1.25 }}>
+                          {cat}
+                        </span>
+                        <div style={{ position: 'relative', width: '76px', flexShrink: 0 }}>
+                          <input
+                            type="number"
+                            step="0.5"
+                            min="0"
+                            max="50"
+                            className="form-input"
+                            style={{ padding: '5px 22px 5px 8px', fontSize: '0.82rem', fontWeight: 800, textAlign: 'right', height: '32px' }}
+                            value={currentVal}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setConfigForm(prev => ({
+                                ...prev,
+                                categoryCommissionRates: {
+                                  ...(prev.categoryCommissionRates || DEFAULT_CATEGORY_COMMISSION_RATES),
+                                  [cat]: val
+                                }
+                              }));
+                            }}
+                          />
+                          <span style={{ position: 'absolute', right: '7px', top: '50%', transform: 'translateY(-50%)', fontSize: '0.74rem', fontWeight: 800, color: 'var(--text-muted)' }}>
+                            %
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -7308,7 +7688,7 @@ service cloud.firestore {
                 padding: '24px',
                 textAlign: 'center',
                 color: 'var(--text-muted)',
-                background: '#FAF8F5',
+                background: '#F8FAFC',
                 borderRadius: '12px',
                 border: '1px dashed var(--border-subtle)',
                 fontSize: '0.84rem'
@@ -7894,6 +8274,32 @@ service cloud.firestore {
                 </div>
               </div>
 
+              <div style={{ marginBottom: '16px', padding: '12px 14px', borderRadius: '12px', background: 'var(--bg-surface-soft, #FDF7F9)', border: '1px solid var(--border-subtle)' }}>
+                <label className="form-label" style={{ fontSize: '0.82rem', fontWeight: 700, display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                  <span>% Cobro Fidely por Canje (Personalizado)</span>
+                  <span style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--c-primary)' }}>
+                    Tarifa del rubro: {getEffectiveCommissionDetails({ category: storeForm.category }, config).commissionPercent}%
+                  </span>
+                </label>
+                <div style={{ position: 'relative' }}>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    max="50"
+                    placeholder={`Automático según rubro (${getEffectiveCommissionDetails({ category: storeForm.category }, config).commissionPercent}%)`}
+                    value={storeForm.commissionPercent ?? ''}
+                    onChange={(e) => setStoreForm({ ...storeForm, commissionPercent: e.target.value })}
+                    className="form-input"
+                    style={{ width: '100%', padding: '10px 32px 10px 12px', borderRadius: '10px', border: '1.5px solid var(--border-light)' }}
+                  />
+                  <span style={{ position: 'absolute', right: '12px', top: '50%', transform: 'translateY(-50%)', fontWeight: 800, color: 'var(--text-muted)' }}>%</span>
+                </div>
+                <span style={{ fontSize: '0.70rem', color: 'var(--text-muted)', marginTop: '4px', display: 'block' }}>
+                  Déjalo vacío para aplicar automáticamente el % de la categoría ({storeForm.category || 'Comercio'}). Si escribes un valor, se fijará solo para esta tienda.
+                </span>
+              </div>
+
               {editingStore && (
                 <div style={{
                   marginBottom: '16px',
@@ -8174,7 +8580,7 @@ service cloud.firestore {
               return (
                 <div>
                   <div style={{
-                    background: '#FAF8F5',
+                    background: '#F8FAFC',
                     border: '1.5px solid #EDE2D5',
                     borderRadius: '14px',
                     padding: '12px 14px',
