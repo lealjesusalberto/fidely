@@ -1728,7 +1728,12 @@ export default function AdminPanelView({
         date: expenseForm.date || new Date().toISOString().slice(0, 10),
         createdAt: new Date().toISOString()
       };
-      await saveExpense(newExp);
+      const saveRes = await saveExpense(newExp);
+      if (saveRes && saveRes.success === false) {
+        onNotify('No se pudo guardar el gasto en la nube: ' + (saveRes.error?.message || 'permiso denegado'), 'error');
+        return;
+      }
+      setAdminExpenses(prev => [newExp, ...prev.filter(x => x.id !== newExp.id)]);
       setExpenseForm(prev => ({ ...prev, description: '', amountUsd: '' }));
       onNotify(`Gasto "${newExp.description}" ($${newExp.amountUsd.toFixed(2)}) registrado.`, 'success');
     } catch (err) {
