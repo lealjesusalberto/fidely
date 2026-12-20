@@ -6698,13 +6698,30 @@ service cloud.firestore {
                       Ajusta el % según margen y ticket del comercio (ej. Heladería 4.5% vs. Ropa 2.5% o Electrónica 1.5%). Cada tienda hereda su rubro salvo que le fijes un % individual.
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => setConfigForm(prev => ({ ...prev, categoryCommissionRates: { ...DEFAULT_CATEGORY_COMMISSION_RATES } }))}
-                  >
-                    Restaurar sugeridos
-                  </button>
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        const baseVal = parseFloat(configForm.redemptionCommissionPercent);
+                        const rateToApply = !Number.isNaN(baseVal) && baseVal >= 0 ? Math.min(50, baseVal) : 2.0;
+                        const allSame = Object.keys(DEFAULT_CATEGORY_COMMISSION_RATES).reduce((acc, cat) => {
+                          acc[cat] = rateToApply;
+                          return acc;
+                        }, {});
+                        setConfigForm(prev => ({ ...prev, categoryCommissionRates: allSame }));
+                      }}
+                    >
+                      Aplicar {configForm.redemptionCommissionPercent ?? 4}% a todos
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => setConfigForm(prev => ({ ...prev, categoryCommissionRates: { ...DEFAULT_CATEGORY_COMMISSION_RATES } }))}
+                    >
+                      Restaurar sugeridos
+                    </button>
+                  </div>
                 </div>
 
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(225px, 1fr))', gap: '8px' }}>
