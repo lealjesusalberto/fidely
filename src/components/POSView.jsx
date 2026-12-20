@@ -1,20 +1,20 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { 
+import {
   Award,
-  Search, 
-  UserPlus, 
-  CreditCard, 
-  Receipt, 
-  Gift, 
-  RotateCcw, 
-  CheckCircle2, 
-  AlertTriangle, 
-  Sparkles, 
-  Printer, 
-  DollarSign, 
-  QrCode, 
-  User, 
-  ShieldCheck, 
+  Search,
+  UserPlus,
+  CreditCard,
+  Receipt,
+  Gift,
+  RotateCcw,
+  CheckCircle2,
+  AlertTriangle,
+  Sparkles,
+  Printer,
+  DollarSign,
+  QrCode,
+  User,
+  ShieldCheck,
   X,
   Clock,
   History,
@@ -77,9 +77,23 @@ import StoreProfileModal from './StoreProfileModal';
 import StoreLogoBadge from './StoreLogoBadge';
 import StoreSubscriptionPaywallView from './StoreSubscriptionPaywallView';
 import AiSalesStrategistPanel from './AiSalesStrategistPanel';
-import { getStoreSubscriptionDetails, isStoreSubscriptionBlocked, calculateRedemptionCommission } from '../utils/subscriptionUtils';
+import {
+  getStoreSubscriptionDetails,
+  isStoreSubscriptionBlocked,
+  calculateRedemptionCommission,
+  MAX_STAMPS_PER_CARD,
+  WELCOME_GIFT_STAMPS
+} from '../utils/subscriptionUtils';
+import {
+  BarChartCard,
+  DonutBreakdownCard,
+  buildLastNDaysBuckets,
+  toDayKey,
+  findAbsentRecurrentClients
+} from './AnalyticsCharts';
+import { processReferralStampBonus } from '../utils/referralUtils';
 import { checkDuplicateClient } from '../utils/clientValidation';
-import { removeProduct, saveReward, saveClient, saveRedemption, saveMovement } from '../firebase/firestoreService';
+import { removeProduct, saveReward, saveClient, saveRedemption, saveMovement, callFidelyApproveStamp, callFidelyCompleteRedemption } from '../firebase/firestoreService';
 import { db, rtdb } from '../firebase/config';
 import { doc, setDoc, updateDoc, collection, query, where, onSnapshot } from 'firebase/firestore';
 import { ref as dbRef, set as dbSet, update as dbUpdate, onValue as dbOnValue } from 'firebase/database';
@@ -115,12 +129,12 @@ export default function POSView({
   // Bloqueo estricto: la tienda autenticada solo puede operar su propio local
   const selectedStore = (currentUser?.role === 'POS' && currentUser?.store)
     ? (stores.find(s => s.id === currentUser.store.id) || currentUser.store)
-    : (propSelectedStore || stores[0] || { 
-        id: 'STR-01', 
-        name: 'Tienda Principal', 
-        city: 'Caracas', 
-        manager: 'Cajero en Turno' 
-      });
+    : (propSelectedStore || stores[0] || {
+      id: 'STR-01',
+      name: 'Tienda Principal',
+      city: 'Caracas',
+      manager: 'Cajero en Turno'
+    });
   // Si la tienda entra por primera vez o no ha configurado su tarjeta, la vista principal es 'CARD_SETUP'
   const [activeTab, setActiveTab] = useState(() => {
     try {
@@ -176,7 +190,7 @@ export default function POSView({
       setHasDownloadedQr(true);
       try {
         localStorage.setItem(`fidely_qr_printed_${storeId}`, 'true');
-      } catch (e) {}
+      } catch (e) { }
     }
   }, [activeTab, propSelectedStore?.id, stores]);
 
@@ -343,11 +357,11 @@ export default function POSView({
 
   // Monto mínimo de compra para generar sello definido por la tienda (o fallback config)
   const storeMinPurchase = parseFloat(
-    currentStoreObj?.minPurchaseForStamp ?? 
-    currentStoreObj?.minPurchaseUsd ?? 
-    safeStore?.minPurchaseForStamp ?? 
-    safeStore?.minPurchaseUsd ?? 
-    config?.minPurchaseUsd ?? 
+    currentStoreObj?.minPurchaseForStamp ??
+    currentStoreObj?.minPurchaseUsd ??
+    safeStore?.minPurchaseForStamp ??
+    safeStore?.minPurchaseUsd ??
+    config?.minPurchaseUsd ??
     5.0
   );
 
@@ -370,9 +384,9 @@ export default function POSView({
       snap.forEach(d => list.push({ ...d.data(), id: d.id }));
       list.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
 
-      const applicable = list.find(a => 
-        a.scope === 'ALL_STORES' || 
-        a.targetStoreId === safeStore?.id || 
+      const applicable = list.find(a =>
+        a.scope === 'ALL_STORES' ||
+        a.targetStoreId === safeStore?.id ||
         a.targetStoreId === currentStoreObj?.id ||
         (safeStore?.firebaseUid && a.targetStoreId === safeStore.firebaseUid)
       );
@@ -397,7 +411,7 @@ export default function POSView({
       const next = [...prev, alertId];
       try {
         localStorage.setItem(`fidely_dismissed_admin_alerts_${currentStoreObj?.id}`, JSON.stringify(next));
-      } catch (e) {}
+      } catch (e) { }
       return next;
     });
   };
@@ -497,205 +511,205 @@ export default function POSView({
       });
     });
   }, [clients, currentStoreObj]);
-    // Políticas y Límites configurados por el Administrador (Global o Tienda)
-    const monthlyLimit = currentStoreObj.maxMonthlyPush ?? (config?.unlimitedPushPerStore ? 0 : (config?.maxMonthlyPushPerStore ?? 4));
-    const maxRecipientsCap = currentStoreObj.maxPushRecipients ?? (config?.unlimitedRecipientsPerPush ? 0 : (config?.maxPushRecipientsPerBroadcast ?? 0));
-    const allowResend = config?.allowPushResend !== false;
-    const resendCooldownHours = config?.pushResendCooldownHours || 24;
+  // Políticas y Límites configurados por el Administrador (Global o Tienda)
+  const monthlyLimit = currentStoreObj.maxMonthlyPush ?? (config?.unlimitedPushPerStore ? 0 : (config?.maxMonthlyPushPerStore ?? 4));
+  const maxRecipientsCap = currentStoreObj.maxPushRecipients ?? (config?.unlimitedRecipientsPerPush ? 0 : (config?.maxPushRecipientsPerBroadcast ?? 0));
+  const allowResend = config?.allowPushResend !== false;
+  const resendCooldownHours = config?.pushResendCooldownHours || 24;
 
-    // Calcular cuántos envíos push ha realizado este local en el mes calendario actual
-    const currentMonthPushesCount = useMemo(() => {
-      const now = new Date();
-      const cYear = now.getFullYear();
-      const cMonth = now.getMonth();
-      let count = 0;
-      (storePromotionsList || []).forEach(p => {
-        if (Array.isArray(p.pushHistory) && p.pushHistory.length > 0) {
-          p.pushHistory.forEach(ts => {
-            const d = new Date(ts);
-            if (d.getFullYear() === cYear && d.getMonth() === cMonth) count++;
-          });
-        } else if (p.createdAt) {
-          const d = new Date(p.createdAt);
+  // Calcular cuántos envíos push ha realizado este local en el mes calendario actual
+  const currentMonthPushesCount = useMemo(() => {
+    const now = new Date();
+    const cYear = now.getFullYear();
+    const cMonth = now.getMonth();
+    let count = 0;
+    (storePromotionsList || []).forEach(p => {
+      if (Array.isArray(p.pushHistory) && p.pushHistory.length > 0) {
+        p.pushHistory.forEach(ts => {
+          const d = new Date(ts);
           if (d.getFullYear() === cYear && d.getMonth() === cMonth) count++;
-        }
-      });
-      return count;
-    }, [storePromotionsList]);
+        });
+      } else if (p.createdAt) {
+        const d = new Date(p.createdAt);
+        if (d.getFullYear() === cYear && d.getMonth() === cMonth) count++;
+      }
+    });
+    return count;
+  }, [storePromotionsList]);
 
-    const isMonthlyLimitReached = monthlyLimit > 0 && currentMonthPushesCount >= monthlyLimit;
-    const remainingPushesThisMonth = monthlyLimit > 0 ? Math.max(0, monthlyLimit - currentMonthPushesCount) : Infinity;
+  const isMonthlyLimitReached = monthlyLimit > 0 && currentMonthPushesCount >= monthlyLimit;
+  const remainingPushesThisMonth = monthlyLimit > 0 ? Math.max(0, monthlyLimit - currentMonthPushesCount) : Infinity;
 
-    // Reenviar notificación push de una promoción existente
-    const handleResendPush = (promo) => {
-      if (isSendingPromo) return;
-      if (isMonthlyLimitReached) {
-        onNotify(`Has alcanzado el límite de ${monthlyLimit} difusiones push este mes. Podrás volver a enviar a partir del 1° del próximo mes.`, 'warning');
+  // Reenviar notificación push de una promoción existente
+  const handleResendPush = (promo) => {
+    if (isSendingPromo) return;
+    if (isMonthlyLimitReached) {
+      onNotify(`Has alcanzado el límite de ${monthlyLimit} difusiones push este mes. Podrás volver a enviar a partir del 1° del próximo mes.`, 'warning');
+      return;
+    }
+
+    // Validación de cooldown entre reenvíos
+    if (promo.lastPushSentAt) {
+      const hoursSinceLast = (Date.now() - new Date(promo.lastPushSentAt).getTime()) / (1000 * 60 * 60);
+      if (hoursSinceLast < resendCooldownHours) {
+        const remainingWait = Math.ceil(resendCooldownHours - hoursSinceLast);
+        onNotify(`Para evitar saturar a tus clientes, debes esperar ${remainingWait} hora(s) antes de volver a enviar push de esta misma promoción.`, 'warning');
         return;
       }
+    }
 
-      // Validación de cooldown entre reenvíos
-      if (promo.lastPushSentAt) {
-        const hoursSinceLast = (Date.now() - new Date(promo.lastPushSentAt).getTime()) / (1000 * 60 * 60);
-        if (hoursSinceLast < resendCooldownHours) {
-          const remainingWait = Math.ceil(resendCooldownHours - hoursSinceLast);
-          onNotify(`Para evitar saturar a tus clientes, debes esperar ${remainingWait} hora(s) antes de volver a enviar push de esta misma promoción.`, 'warning');
-          return;
-        }
-      }
+    setPromoToResend(promo);
+  };
 
-      setPromoToResend(promo);
-    };
+  const handleConfirmResendPush = async () => {
+    if (!promoToResend || isSendingPromo) return;
+    setIsSendingPromo(true);
+    try {
+      const promo = promoToResend;
+      const nowIso = new Date().toISOString();
+      const nowTimestamp = Date.now();
+      const currentHistory = Array.isArray(promo.pushHistory) ? promo.pushHistory : (promo.createdAt ? [promo.createdAt] : []);
+      const updatedHistory = [...currentHistory, nowIso];
+      const newDispatches = (promo.totalPushDispatches || 1) + 1;
 
-    const handleConfirmResendPush = async () => {
-      if (!promoToResend || isSendingPromo) return;
-      setIsSendingPromo(true);
-      try {
-        const promo = promoToResend;
-        const nowIso = new Date().toISOString();
-        const nowTimestamp = Date.now();
-        const currentHistory = Array.isArray(promo.pushHistory) ? promo.pushHistory : (promo.createdAt ? [promo.createdAt] : []);
-        const updatedHistory = [...currentHistory, nowIso];
-        const newDispatches = (promo.totalPushDispatches || 1) + 1;
+      // 1. Actualizar en Firestore
+      const promoRef = doc(db, 'store_promotions', promo.id);
+      await updateDoc(promoRef, {
+        lastPushSentAt: nowIso,
+        lastPushTrigger: nowTimestamp,
+        pushHistory: updatedHistory,
+        totalPushDispatches: newDispatches,
+        status: 'ACTIVA'
+      });
 
-        // 1. Actualizar en Firestore
-        const promoRef = doc(db, 'store_promotions', promo.id);
-        await updateDoc(promoRef, {
+      // 2. Actualizar en RTDB -> dispara Cloud Function onTiendaPromocionPush
+      if (rtdb) {
+        const rtdbRef = dbRef(rtdb, `tiendas_promociones/${currentStoreObj.id}/${promo.id}`);
+        await dbUpdate(rtdbRef, {
           lastPushSentAt: nowIso,
           lastPushTrigger: nowTimestamp,
           pushHistory: updatedHistory,
           totalPushDispatches: newDispatches,
           status: 'ACTIVA'
         });
-
-        // 2. Actualizar en RTDB -> dispara Cloud Function onTiendaPromocionPush
-        if (rtdb) {
-          const rtdbRef = dbRef(rtdb, `tiendas_promociones/${currentStoreObj.id}/${promo.id}`);
-          await dbUpdate(rtdbRef, {
-            lastPushSentAt: nowIso,
-            lastPushTrigger: nowTimestamp,
-            pushHistory: updatedHistory,
-            totalPushDispatches: newDispatches,
-            status: 'ACTIVA'
-          });
-        }
-
-        onNotify(`🔔 ¡Notificación push reenviada con éxito a tus clientes fidelizados! (Envío ${newDispatches})`, 'success');
-        setPromoToResend(null);
-      } catch (err) {
-        console.error('Error reenviando push:', err);
-        onNotify('Error al reenviar la notificación push: ' + err.message, 'error');
-      } finally {
-        setIsSendingPromo(false);
       }
-    };
 
-    // Helper: Determina si una promoción está vencida o finalizada
-    const isPromotionExpired = (promo) => {
-      if (!promo) return false;
-      const statusUpper = String(promo.status || '').toUpperCase().trim();
-      if (['FINALIZADO', 'FINALIZADA', 'VENCIDO', 'VENCIDA', 'INACTIVO', 'INACTIVA', 'CANCELADO', 'CANCELADA', 'AGOTADO', 'AGOTADA'].includes(statusUpper)) {
-        return true;
-      }
-      const now = new Date();
-      if (promo.expiredAt) {
-        const d = new Date(promo.expiredAt);
-        if (!isNaN(d.getTime()) && now >= d) return true;
-      }
-      if (promo.expiresAt) {
-        const d = new Date(promo.expiresAt);
-        if (!isNaN(d.getTime()) && now > d) return true;
-      }
-      if (promo.validityDate) {
-        const todayStr = now.toISOString().slice(0, 10);
-        if (promo.validityDate < todayStr) return true;
-      }
-      if (!promo.isUnlimited && promo.remainingStock !== undefined && promo.remainingStock <= 0) {
-        return true;
-      }
-      return false;
-    };
+      onNotify(`🔔 ¡Notificación push reenviada con éxito a tus clientes fidelizados! (Envío ${newDispatches})`, 'success');
+      setPromoToResend(null);
+    } catch (err) {
+      console.error('Error reenviando push:', err);
+      onNotify('Error al reenviar la notificación push: ' + err.message, 'error');
+    } finally {
+      setIsSendingPromo(false);
+    }
+  };
 
-    const activePromotionsList = useMemo(() => {
-      return (storePromotionsList || []).filter(p => !isPromotionExpired(p));
-    }, [storePromotionsList]);
+  // Helper: Determina si una promoción está vencida o finalizada
+  const isPromotionExpired = (promo) => {
+    if (!promo) return false;
+    const statusUpper = String(promo.status || '').toUpperCase().trim();
+    if (['FINALIZADO', 'FINALIZADA', 'VENCIDO', 'VENCIDA', 'INACTIVO', 'INACTIVA', 'CANCELADO', 'CANCELADA', 'AGOTADO', 'AGOTADA'].includes(statusUpper)) {
+      return true;
+    }
+    const now = new Date();
+    if (promo.expiredAt) {
+      const d = new Date(promo.expiredAt);
+      if (!isNaN(d.getTime()) && now >= d) return true;
+    }
+    if (promo.expiresAt) {
+      const d = new Date(promo.expiresAt);
+      if (!isNaN(d.getTime()) && now > d) return true;
+    }
+    if (promo.validityDate) {
+      const todayStr = now.toISOString().slice(0, 10);
+      if (promo.validityDate < todayStr) return true;
+    }
+    if (!promo.isUnlimited && promo.remainingStock !== undefined && promo.remainingStock <= 0) {
+      return true;
+    }
+    return false;
+  };
 
-    const expiredPromotionsList = useMemo(() => {
-      return (storePromotionsList || []).filter(p => isPromotionExpired(p));
-    }, [storePromotionsList]);
+  const activePromotionsList = useMemo(() => {
+    return (storePromotionsList || []).filter(p => !isPromotionExpired(p));
+  }, [storePromotionsList]);
 
-    // Helper: Formateo seguro de fechas para evitar "Invalid Date"
-    const formatPromoDate = (dateVal, fallbackTimestamp) => {
-      const val = dateVal || fallbackTimestamp;
-      if (!val) return 'Reciente';
-      let d;
-      if (typeof val?.toDate === 'function') {
-        d = val.toDate();
-      } else if (val?.seconds) {
-        d = new Date(val.seconds * 1000);
-      } else if (val?._seconds) {
-        d = new Date(val._seconds * 1000);
-      } else if (typeof val === 'number') {
-        d = new Date(val);
-      } else {
-        d = new Date(val);
-      }
-      if (isNaN(d.getTime())) return 'Reciente';
-      return d.toLocaleDateString('es-VE', { day: '2-digit', month: 'short' });
-    };
+  const expiredPromotionsList = useMemo(() => {
+    return (storePromotionsList || []).filter(p => isPromotionExpired(p));
+  }, [storePromotionsList]);
 
-    // Finalizar manualmente una promoción activa (abre modal de confirmación elegante)
-    const handleExpirePromotion = (promo) => {
-      setPromoToEnd(promo);
-    };
+  // Helper: Formateo seguro de fechas para evitar "Invalid Date"
+  const formatPromoDate = (dateVal, fallbackTimestamp) => {
+    const val = dateVal || fallbackTimestamp;
+    if (!val) return 'Reciente';
+    let d;
+    if (typeof val?.toDate === 'function') {
+      d = val.toDate();
+    } else if (val?.seconds) {
+      d = new Date(val.seconds * 1000);
+    } else if (val?._seconds) {
+      d = new Date(val._seconds * 1000);
+    } else if (typeof val === 'number') {
+      d = new Date(val);
+    } else {
+      d = new Date(val);
+    }
+    if (isNaN(d.getTime())) return 'Reciente';
+    return d.toLocaleDateString('es-VE', { day: '2-digit', month: 'short' });
+  };
 
-    const handleConfirmExpirePromotion = async () => {
-      if (!promoToEnd || isEndingPromo) return;
-      setIsEndingPromo(true);
-      try {
-        const promo = promoToEnd;
-        const nowIso = new Date().toISOString();
-        const promoRef = doc(db, 'store_promotions', promo.id);
-        await updateDoc(promoRef, {
+  // Finalizar manualmente una promoción activa (abre modal de confirmación elegante)
+  const handleExpirePromotion = (promo) => {
+    setPromoToEnd(promo);
+  };
+
+  const handleConfirmExpirePromotion = async () => {
+    if (!promoToEnd || isEndingPromo) return;
+    setIsEndingPromo(true);
+    try {
+      const promo = promoToEnd;
+      const nowIso = new Date().toISOString();
+      const promoRef = doc(db, 'store_promotions', promo.id);
+      await updateDoc(promoRef, {
+        status: 'FINALIZADO',
+        expiredAt: nowIso,
+        expiresAt: nowIso
+      });
+      if (rtdb) {
+        const rtdbRef = dbRef(rtdb, `tiendas_promociones/${currentStoreObj.id}/${promo.id}`);
+        await dbUpdate(rtdbRef, {
           status: 'FINALIZADO',
           expiredAt: nowIso,
           expiresAt: nowIso
         });
-        if (rtdb) {
-          const rtdbRef = dbRef(rtdb, `tiendas_promociones/${currentStoreObj.id}/${promo.id}`);
-          await dbUpdate(rtdbRef, {
-            status: 'FINALIZADO',
-            expiredAt: nowIso,
-            expiresAt: nowIso
-          });
-        }
-        onNotify(`Promoción "${promo.title}" finalizada y guardada en el historial.`, 'info');
-        setPromoToEnd(null);
-      } catch (err) {
-        console.error('Error finalizando promoción:', err);
-        onNotify('Error al finalizar promoción: ' + err.message, 'error');
-      } finally {
-        setIsEndingPromo(false);
       }
-    };
+      onNotify(`Promoción "${promo.title}" finalizada y guardada en el historial.`, 'info');
+      setPromoToEnd(null);
+    } catch (err) {
+      console.error('Error finalizando promoción:', err);
+      onNotify('Error al finalizar promoción: ' + err.message, 'error');
+    } finally {
+      setIsEndingPromo(false);
+    }
+  };
 
-    // Reutilizar datos de una promoción vencida para redactar una nueva
-    const handleReusePromotion = (promo) => {
-      setPromoForm(prev => ({
-        ...prev,
-        title: promo.title || '',
-        message: promo.message || '',
-        badgeType: promo.badgeType || 'PROMO',
-        imageUrl: promo.imageUrl || '',
-        validityType: promo.validityType || 'UNTIL_DATE',
-        validityDate: new Date(Date.now() + 86400000 * 3).toISOString().slice(0, 10),
-        isUnlimited: promo.isUnlimited !== false,
-        totalStock: promo.totalStock || 20
-      }));
-      setPromoSubTab('ACTIVES');
-      window.scrollTo({ top: 400, behavior: 'smooth' });
-      onNotify(`Datos de "${promo.title}" cargados en el formulario. Modifica lo que desees y publica.`, 'info');
-    };
+  // Reutilizar datos de una promoción vencida para redactar una nueva
+  const handleReusePromotion = (promo) => {
+    setPromoForm(prev => ({
+      ...prev,
+      title: promo.title || '',
+      message: promo.message || '',
+      badgeType: promo.badgeType || 'PROMO',
+      imageUrl: promo.imageUrl || '',
+      validityType: promo.validityType || 'UNTIL_DATE',
+      validityDate: new Date(Date.now() + 86400000 * 3).toISOString().slice(0, 10),
+      isUnlimited: promo.isUnlimited !== false,
+      totalStock: promo.totalStock || 20
+    }));
+    setPromoSubTab('ACTIVES');
+    window.scrollTo({ top: 400, behavior: 'smooth' });
+    onNotify(`Datos de "${promo.title}" cargados en el formulario. Modifica lo que desees y publica.`, 'info');
+  };
 
 
   // Escuchar historial de promociones y estado en vivo de cupones desde Firestore (y fallback RTDB)
@@ -759,7 +773,7 @@ export default function POSView({
     setIsSendingPromo(true);
     try {
       const promoId = `PROMO-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
-      
+
       // Fecha exacta de expiración (23:59:59 del día de vigencia)
       const expiresAt = new Date(`${promoForm.validityDate}T23:59:59`).toISOString();
 
@@ -767,8 +781,8 @@ export default function POSView({
         id: promoId,
         storeId: currentStoreObj.id,
         storeName: currentStoreObj.name,
-        storeLogo: (currentStoreObj.logo && currentStoreObj.logo.startsWith('http')) 
-          ? currentStoreObj.logo 
+        storeLogo: (currentStoreObj.logo && currentStoreObj.logo.startsWith('http'))
+          ? currentStoreObj.logo
           : (typeof window !== 'undefined' ? `${window.location.origin}/fidely_white_bg.png` : 'https://fidelyclub.net/fidely_white_bg.png'),
         title: promoForm.title.trim(),
         message: promoForm.message.trim(),
@@ -833,27 +847,23 @@ export default function POSView({
       return false;
     }
 
-    // Regla de aislamiento estricto: Si ambos tienen nombre de tienda y NO coinciden, NO es la misma tienda.
-    if (sName && curName) {
-      const matchName = sName === curName || sName.includes(curName) || curName.includes(sName);
-      if (!matchName) {
-        return false;
-      }
-    }
-
     // Descartar cupones de pruebas antiguas de "SMART" si el comercio actual no se llama así
     if (curName && !curName.includes('smart') && sName.includes('smart')) {
       return false;
     }
 
+    // Prioridad 1: Coincidencia exacta por storeId (aunque el comercio haya cambiado de nombre o la tarjeta tenga un alias)
     if (sId && curId) {
       if (sId === curId) return true;
       if (sId.includes('-') && sId.split('-')[1] === curId) return true;
       if (curId.includes('-') && curId.split('-')[1] === sId) return true;
+      // Si ambos tienen IDs explícitos y NO coinciden, no pertenecen a la misma tienda
+      return false;
     }
 
+    // Prioridad 2: Respaldo por nombre solo cuando no hay storeId en el registro
     if (sName && curName) {
-      if (sName === curName) return true;
+      return sName === curName || sName.includes(curName) || curName.includes(sName);
     }
 
     return false;
@@ -911,7 +921,7 @@ export default function POSView({
       return false;
     }
     // Solo solicitudes en mostrador que requieren aprobación activa del cajero (solicitud de sello digital o canje de premio acumulado por sellos)
-    return r.status === 'PENDIENTE';
+    return String(r.status || '').trim().toUpperCase() === 'PENDIENTE';
   });
 
   // Historial auditado de sellos y canjes aprobados del cliente identificado en este comercio aliado
@@ -923,7 +933,7 @@ export default function POSView({
     // 1. Redemptions (solicitudes de sello y canjes de premios por mostrador/QR)
     (redemptions || []).forEach(r => {
       if (!isMatchStore(r.storeId, safeStore.id, r.storeName, safeStore.name)) return;
-      const isClient = r.clientId === identifiedClient.id || 
+      const isClient = r.clientId === identifiedClient.id ||
         (r.clientDocId && identifiedClient.docId && String(r.clientDocId).trim() === String(identifiedClient.docId).trim()) ||
         (r.clientDocId && identifiedClient.cedula && String(r.clientDocId).trim() === String(identifiedClient.cedula).trim());
       if (!isClient) return;
@@ -946,7 +956,7 @@ export default function POSView({
     // 2. Movements (movimientos auditados de sellos)
     (movements || []).forEach(m => {
       if (!isMatchStore(m.storeId, safeStore.id, m.storeName, safeStore.name)) return;
-      const isClient = m.clientId === identifiedClient.id || 
+      const isClient = m.clientId === identifiedClient.id ||
         (m.clientDocId && identifiedClient.docId && String(m.clientDocId).trim() === String(identifiedClient.docId).trim()) ||
         (m.clientDocId && identifiedClient.cedula && String(m.clientDocId).trim() === String(identifiedClient.cedula).trim());
       if (!isClient) return;
@@ -984,7 +994,7 @@ export default function POSView({
     // 3. Compras registradas en este local que acreditaron sellos
     (purchases || []).forEach(p => {
       if (!isMatchStore(p.storeId, safeStore.id, p.storeName, safeStore.name)) return;
-      const isClient = p.clientId === identifiedClient.id || 
+      const isClient = p.clientId === identifiedClient.id ||
         (p.clientDocId && identifiedClient.docId && String(p.clientDocId).trim() === String(identifiedClient.docId).trim()) ||
         (p.clientDocId && identifiedClient.cedula && String(p.clientDocId).trim() === String(identifiedClient.cedula).trim());
       if (!isClient) return;
@@ -1027,7 +1037,7 @@ export default function POSView({
       gain.connect(ctx.destination);
       osc.start();
       osc.stop(ctx.currentTime + 0.5);
-    } catch (e) {}
+    } catch (e) { }
   };
 
   // Real-time alert on new incoming counter QR redemptions
@@ -1036,8 +1046,8 @@ export default function POSView({
     if (pendingRedemptionsForStore.length > prevCountRef.current) {
       playChime();
       const latest = pendingRedemptionsForStore[0];
-      const isRewardClaim = latest.type === 'STAMP_REWARD_CLAIM' || 
-        latest.isRewardClaim === true || 
+      const isRewardClaim = latest.type === 'STAMP_REWARD_CLAIM' ||
+        latest.isRewardClaim === true ||
         latest.claimType === 'REWARD' ||
         (Boolean(latest.rewardTitle) && !latest.rewardTitle.includes('+1 Sello') && latest.isStampRequest !== true && latest.type !== 'STAMP_REQUEST');
       const isStamp = !isRewardClaim && (latest.type === 'STAMP_REQUEST' || latest.isStampRequest === true || latest.rewardTitle?.includes('+1 Sello'));
@@ -1054,14 +1064,14 @@ export default function POSView({
   }, [pendingRedemptionsForStore.length, isMobilePosMode]);
 
   // Approve stamp request (+1 Sello) from customer QR scan
-  const handleApproveStampRequest = (req) => {
+  const handleApproveStampRequest = async (req) => {
     if (isSubscriptionBlocked) {
       if (onNotify) onNotify('⚠️ Debes adquirir una membresía de fidely PRO para poder aprobar y otorgar sellos a tus clientes.', 'warning');
       setActiveTab('MEMBERSHIP');
       return;
     }
-    const targetClient = clients.find(c => 
-      c.id === req.clientId || 
+    const targetClient = clients.find(c =>
+      c.id === req.clientId ||
       (c.cedula && req.clientDocId && String(c.cedula).trim() === String(req.clientDocId).trim()) ||
       (c.id && req.clientDocId && String(c.id).trim() === String(req.clientDocId).trim())
     );
@@ -1086,18 +1096,18 @@ export default function POSView({
     const maxStamps = Math.max(...storeRewards.map(r => Number(r.stamps) || 6), targetStamps);
 
     if (!existingCard) {
-      newStampsCount = 1;
+      newStampsCount = Math.min(maxStamps, WELCOME_GIFT_STAMPS + 1);
       const newCard = {
         id: `CARD-${safeStore.id}-${(targetClient.id || 'CLI').replace(/[^a-zA-Z0-9]/g, '').slice(-4)}`,
         storeId: safeStore.id,
         storeName: safeStore.name,
         storeCategory: safeStore.category || 'Comercio Aliado',
-        cardColor: safeStore.cardColor || safeStore.design?.cardColor || '#9C382A',
-        cardGradient: safeStore.cardGradient || safeStore.design?.cardGradient || '#DE8B76',
+        cardColor: safeStore.cardColor || safeStore.design?.cardColor || '#70092B',
+        cardGradient: safeStore.cardGradient || safeStore.design?.cardGradient || '#70092B',
         logo: safeStore.logo || null,
         stampIcon: safeStore.stampIcon || safeStore.design?.stampIcon || 'star',
-        stampsTarget: maxStamps,
-        currentStamps: 1,
+        stampsTarget: Math.min(MAX_STAMPS_PER_CARD, maxStamps),
+        currentStamps: newStampsCount,
         stampRewards: storeRewards,
         rewardTitle: safeStore.rewardTitle || safeStore.currentReward || 'Premio de Fidelidad en Tienda',
         stampCondition: safeStore.stampCondition || '1 sello por cada compra elegible',
@@ -1107,29 +1117,42 @@ export default function POSView({
       };
       updatedLoyaltyCards.push(newCard);
     } else {
-      newStampsCount = (existingCard.currentStamps || 0) + 1;
+      const baseStamps = !(Number(existingCard.completedCycles || 0) > 0)
+        ? Math.max(Number(existingCard.currentStamps) || 0, WELCOME_GIFT_STAMPS)
+        : (Number(existingCard.currentStamps) || 0);
+      newStampsCount = baseStamps + 1;
       targetStamps = existingCard.stampsTarget || maxStamps;
-      updatedLoyaltyCards = updatedLoyaltyCards.map(c => 
+      updatedLoyaltyCards = updatedLoyaltyCards.map(c =>
         (c.storeId === existingCard.storeId || isMatchStore(c.storeId, safeStore.id, c.storeName, safeStore.name))
           ? {
-              ...c,
-              currentStamps: newStampsCount,
-              stampsTarget: maxStamps,
-              stampRewards: storeRewards,
-              rewardTitle: safeStore.rewardTitle || c.rewardTitle,
-              lastStampAt: currentDate
-            }
+            ...c,
+            currentStamps: newStampsCount,
+            stampsTarget: maxStamps,
+            stampRewards: storeRewards,
+            rewardTitle: safeStore.rewardTitle || c.rewardTitle,
+            lastStampAt: currentDate
+          }
           : c
       );
     }
 
     const updatedClientDoc = { ...targetClient, loyaltyCards: updatedLoyaltyCards };
-    const updatedClients = clients.map(c => 
-      c.id === targetClient.id 
+    const updatedClients = clients.map(c =>
+      c.id === targetClient.id
         ? updatedClientDoc
         : c
     );
     setClients(updatedClients);
+
+    // Si este cliente vino referido y aún no se ha premiado al referidor en esta tienda, acreditar +1 sello
+    processReferralStampBonus({
+      referredClient: updatedClientDoc,
+      store: safeStore,
+      clients: updatedClients,
+      setClients,
+      setRedemptions,
+      onNotify
+    });
 
     if (identifiedClient && identifiedClient.id === targetClient.id) {
       setIdentifiedClient({ ...identifiedClient, loyaltyCards: updatedLoyaltyCards });
@@ -1144,7 +1167,7 @@ export default function POSView({
       auditVerified: true
     };
 
-    const updatedRedemptions = redemptions.map(r => 
+    const updatedRedemptions = redemptions.map(r =>
       r.id === req.id ? approvedRequest : r
     );
     setRedemptions(updatedRedemptions);
@@ -1168,13 +1191,24 @@ export default function POSView({
       setMovements(prev => [newMovement, ...prev]);
     }
 
-    // Persistir en Firestore en tiempo real
-    try {
-      saveClient(updatedClientDoc);
-      saveRedemption(approvedRequest);
-      saveMovement(newMovement);
-    } catch (e) {
-      console.warn('[POS] Error guardando aprobación de sello en Firestore:', e);
+    // Ejecutar acreditación segura en Cloud Function primero
+    const cfStampRes = await callFidelyApproveStamp({
+      storeId: safeStore.id,
+      clientId: targetClient.id,
+      redemptionId: req.id,
+      stampsToAdd: 1,
+      notes: `Sello digital acreditado por escaneo QR en mostrador (+1 Sello. Total acumulado: ${newStampsCount}/${maxStamps})`
+    });
+
+    // Persistir localmente / fallback solo si la Cloud Function no aplicó (ej. sesión sin Firebase Auth)
+    if (!cfStampRes?.success) {
+      try {
+        saveClient(updatedClientDoc);
+        saveRedemption(approvedRequest);
+        saveMovement(newMovement);
+      } catch (e) {
+        console.warn('[POS] Error guardando aprobación de sello en Firestore:', e);
+      }
     }
 
     setSelectedPendingRedemption(null);
@@ -1193,13 +1227,13 @@ export default function POSView({
       authorizedBy: safeStore.manager || 'Cajero en Turno',
       auditVerified: true
     };
-    const updatedRedemptions = redemptions.map(r => 
+    const updatedRedemptions = redemptions.map(r =>
       r.id === req.id ? rejectedReq : r
     );
     setRedemptions(updatedRedemptions);
     try {
       await saveRedemption(rejectedReq);
-    } catch (e) {}
+    } catch (e) { }
     setSelectedPendingRedemption(null);
     setShowRejectForm(false);
     onNotify(`Solicitud de sello de ${req.clientName || 'cliente'} rechazada.`, 'warning');
@@ -1270,8 +1304,8 @@ export default function POSView({
       setActiveTab('MEMBERSHIP');
       return;
     }
-    const targetClient = clients.find(c => 
-      c.id === req.clientId || 
+    const targetClient = clients.find(c =>
+      c.id === req.clientId ||
       (c.cedula && req.clientDocId && String(c.cedula).trim() === String(req.clientDocId).trim()) ||
       (c.id && req.clientDocId && String(c.id).trim() === String(req.clientDocId).trim())
     );
@@ -1286,7 +1320,7 @@ export default function POSView({
 
     const clientCards = targetClient.loyaltyCards || [];
     const existingCard = clientCards.find(c => isMatchStore(c.storeId, safeStore.id, c.storeName, safeStore.name));
-    
+
     const cost = Number(req.stampsCost || safeStore.stampsTarget || 6);
     const current = existingCard ? Number(existingCard.currentStamps || 0) : Number(req.currentStamps || 0);
 
@@ -1295,6 +1329,15 @@ export default function POSView({
       onNotify(`⚠️ Sellos insuficientes: ${targetClient.name} tiene ${current} de ${cost} sellos requeridos. No se puede validar la entrega del premio.`, 'error');
       return;
     }
+
+    // Ejecutar canje y comisión de forma atómica en Cloud Function
+    const cfRedeemRes = await callFidelyCompleteRedemption({
+      storeId: safeStore.id,
+      clientId: targetClient.id,
+      redemptionId: req.id,
+      rewardTitle: req.rewardTitle || 'Premio de Fidelidad',
+      stampsCost: cost
+    });
 
     const remainingStamps = Math.max(0, current - cost);
     const targetStamps = existingCard?.stampsTarget || Number(safeStore.stampsTarget || 6);
@@ -1317,10 +1360,12 @@ export default function POSView({
       loyaltyCards: updatedLoyaltyCards
     };
 
-    try {
-      await saveClient(updatedClient);
-    } catch (e) {
-      console.warn('[POS] Error guardando cliente tras canje:', e);
+    if (!cfRedeemRes?.success) {
+      try {
+        await saveClient(updatedClient);
+      } catch (e) {
+        console.warn('[POS] Error guardando cliente tras canje:', e);
+      }
     }
 
     if (setClients) {
@@ -1341,17 +1386,19 @@ export default function POSView({
       auditVerified: true
     };
 
-    const updatedRedemptions = redemptions.map(r => 
+    const updatedRedemptions = redemptions.map(r =>
       r.id === req.id ? approvedRewardDoc : r
     );
     setRedemptions(updatedRedemptions);
 
-    // Registrar comisión por tarjeta llena / canje en el estado de cuenta de la tienda
-    recordRedemptionCommission({
-      targetClient,
-      stampsCost: cost,
-      rewardTitle: req.rewardTitle
-    });
+    // Registrar comisión por tarjeta llena / canje en el estado de cuenta de la tienda (fallback si CF no aplicó)
+    if (!cfRedeemRes?.success) {
+      recordRedemptionCommission({
+        targetClient,
+        stampsCost: cost,
+        rewardTitle: req.rewardTitle
+      });
+    }
 
     const newMovement = {
       id: `MOV-PREMIO-${Date.now().toString().slice(-4)}`,
@@ -1372,11 +1419,13 @@ export default function POSView({
       setMovements(prev => [newMovement, ...prev]);
     }
 
-    try {
-      await saveRedemption(approvedRewardDoc);
-      await saveMovement(newMovement);
-    } catch (e) {
-      console.warn('[POS] Error guardando canje en Firestore:', e);
+    if (!cfRedeemRes?.success) {
+      try {
+        await saveRedemption(approvedRewardDoc);
+        await saveMovement(newMovement);
+      } catch (e) {
+        console.warn('[POS] Error guardando canje en Firestore:', e);
+      }
     }
 
     setSelectedPendingRedemption(null);
@@ -1395,13 +1444,13 @@ export default function POSView({
       authorizedBy: safeStore.manager || 'Cajero en Turno',
       auditVerified: true
     };
-    const updatedRedemptions = redemptions.map(r => 
+    const updatedRedemptions = redemptions.map(r =>
       r.id === req.id ? rejectedDoc : r
     );
     setRedemptions(updatedRedemptions);
     try {
       await saveRedemption(rejectedDoc);
-    } catch (e) {}
+    } catch (e) { }
     setSelectedPendingRedemption(null);
     setShowRejectForm(false);
     onNotify(`Canje de premio de ${req.clientName || 'cliente'} rechazado.`, 'warning');
@@ -1441,12 +1490,22 @@ export default function POSView({
     const newGlobalBalance = Math.max(0, (targetClient.pointsBalance || 0) - req.pointsCost);
     const currentDate = new Date().toISOString().replace('T', ' ').slice(0, 16);
 
-    const updatedClients = clients.map(c => 
-      c.id === targetClient.id 
+    const updatedClients = clients.map(c =>
+      c.id === targetClient.id
         ? { ...c, pointsBalance: newGlobalBalance, storeBalances: newStoreBalances }
         : c
     );
     setClients(updatedClients);
+
+    // Si este cliente vino referido y aún no se ha premiado al referidor en esta tienda, acreditar +1 sello
+    processReferralStampBonus({
+      referredClient: updatedClientDoc,
+      store: safeStore,
+      clients: updatedClients,
+      setClients,
+      setRedemptions,
+      onNotify
+    });
     const freshClient = updatedClients.find(c => c.id === targetClient.id);
     setIdentifiedClient(freshClient);
 
@@ -1476,15 +1535,15 @@ export default function POSView({
     };
     setMovements([newMovement, ...movements]);
 
-    const updatedRedemptions = redemptions.map(r => 
-      r.id === req.id 
+    const updatedRedemptions = redemptions.map(r =>
+      r.id === req.id
         ? {
-            ...r,
-            status: 'APROBADO',
-            dateUsed: currentDate,
-            authorizedBy: selectedStore.manager || 'Cajero en Turno',
-            auditVerified: true
-          }
+          ...r,
+          status: 'APROBADO',
+          dateUsed: currentDate,
+          authorizedBy: selectedStore.manager || 'Cajero en Turno',
+          auditVerified: true
+        }
         : r
     );
     setRedemptions(updatedRedemptions);
@@ -1506,15 +1565,25 @@ export default function POSView({
         [selectedStore.id]: curPts + approvedQrCredit.pointsCost
       };
       const restoredGlobalBalance = clientToRestore.pointsBalance + approvedQrCredit.pointsCost;
-      const updatedClients = clients.map(c => 
-        c.id === clientToRestore.id 
+      const updatedClients = clients.map(c =>
+        c.id === clientToRestore.id
           ? { ...c, pointsBalance: restoredGlobalBalance, storeBalances: restoredStoreBalances }
           : c
       );
       setClients(updatedClients);
+
+    // Si este cliente vino referido y aún no se ha premiado al referidor en esta tienda, acreditar +1 sello
+    processReferralStampBonus({
+      referredClient: updatedClientDoc,
+      store: safeStore,
+      clients: updatedClients,
+      setClients,
+      setRedemptions,
+      onNotify
+    });
       setIdentifiedClient(updatedClients.find(c => c.id === clientToRestore.id));
     }
-    const updatedRedemptions = redemptions.map(r => 
+    const updatedRedemptions = redemptions.map(r =>
       r.id === approvedQrCredit.reqId ? { ...r, status: 'RECHAZADO', rejectionReason: 'Cancelado en caja por el cajero' } : r
     );
     setRedemptions(updatedRedemptions);
@@ -1526,15 +1595,15 @@ export default function POSView({
   const handleRejectPendingRedemption = (req) => {
     const reason = rejectionReasonInput.trim() || 'Verificación de compras o puntos no conforme en caja';
     const currentDate = new Date().toISOString().replace('T', ' ').slice(0, 16);
-    const updatedRedemptions = redemptions.map(r => 
-      r.id === req.id 
+    const updatedRedemptions = redemptions.map(r =>
+      r.id === req.id
         ? {
-            ...r,
-            status: 'RECHAZADO',
-            rejectionReason: reason,
-            dateUsed: currentDate,
-            authorizedBy: selectedStore.manager || 'Cajero en Turno'
-          }
+          ...r,
+          status: 'RECHAZADO',
+          rejectionReason: reason,
+          dateUsed: currentDate,
+          authorizedBy: selectedStore.manager || 'Cajero en Turno'
+        }
         : r
     );
     setRedemptions(updatedRedemptions);
@@ -1552,12 +1621,12 @@ export default function POSView({
     const cleanName = (c.name || '').toLowerCase();
     const cleanEmail = (c.email || '').toLowerCase();
     const query = searchQuery.trim().toLowerCase();
-    return cleanDoc.includes(cleanSearch) || 
-           cleanPhone.includes(cleanSearch) || 
-           cleanName.includes(query) ||
-           cleanEmail.includes(query) ||
-           (c.qrCode && c.qrCode.toLowerCase().includes(query)) ||
-           c.id.toLowerCase().includes(cleanSearch);
+    return cleanDoc.includes(cleanSearch) ||
+      cleanPhone.includes(cleanSearch) ||
+      cleanName.includes(query) ||
+      cleanEmail.includes(query) ||
+      (c.qrCode && c.qrCode.toLowerCase().includes(query)) ||
+      c.id.toLowerCase().includes(cleanSearch);
   });
 
   // Direct apply previous coupon helper from past accumulated points
@@ -1576,16 +1645,26 @@ export default function POSView({
 
     const newStorePts = currentStorePts - pointsCost;
     const newGlobalBalance = Math.max(0, identifiedClient.pointsBalance - pointsCost);
-    const updatedClients = clients.map(c => 
-      c.id === identifiedClient.id 
-        ? { 
-            ...c, 
-            pointsBalance: newGlobalBalance, 
-            storeBalances: { ...(c.storeBalances || {}), [safeStore.id]: newStorePts } 
-          }
+    const updatedClients = clients.map(c =>
+      c.id === identifiedClient.id
+        ? {
+          ...c,
+          pointsBalance: newGlobalBalance,
+          storeBalances: { ...(c.storeBalances || {}), [safeStore.id]: newStorePts }
+        }
         : c
     );
     setClients(updatedClients);
+
+    // Si este cliente vino referido y aún no se ha premiado al referidor en esta tienda, acreditar +1 sello
+    processReferralStampBonus({
+      referredClient: updatedClientDoc,
+      store: safeStore,
+      clients: updatedClients,
+      setClients,
+      setRedemptions,
+      onNotify
+    });
     const freshClient = updatedClients.find(c => c.id === identifiedClient.id);
     setIdentifiedClient(freshClient);
 
@@ -1604,7 +1683,7 @@ export default function POSView({
   const handlePosClientQrScan = (decodedText) => {
     if (!decodedText) return;
     const clean = String(decodedText).trim();
-    const matched = clients.find(c => 
+    const matched = clients.find(c =>
       c.qrCode?.toLowerCase() === clean.toLowerCase() ||
       c.docId?.toLowerCase().replace(/[^a-z0-9]/g, '') === clean.toLowerCase().replace(/[^a-z0-9]/g, '') ||
       c.id.toLowerCase() === clean.toLowerCase() ||
@@ -1658,18 +1737,18 @@ export default function POSView({
       const maxStamps = Math.max(...storeRewards.map(r => Number(r.stamps) || 6), targetStamps);
 
       if (!existingCard) {
-        newStampsCount = 1;
+        newStampsCount = Math.min(maxStamps, WELCOME_GIFT_STAMPS + 1);
         const newCard = {
           id: `CARD-${safeStore.id}-${(targetClient.id || 'CLI').replace(/[^a-zA-Z0-9]/g, '').slice(-4)}`,
           storeId: safeStore.id,
           storeName: safeStore.name,
           storeCategory: safeStore.category || 'Comercio Aliado',
-          cardColor: safeStore.cardColor || safeStore.design?.cardColor || '#9C382A',
-          cardGradient: safeStore.cardGradient || safeStore.design?.cardGradient || '#DE8B76',
+          cardColor: safeStore.cardColor || safeStore.design?.cardColor || '#70092B',
+          cardGradient: safeStore.cardGradient || safeStore.design?.cardGradient || '#70092B',
           logo: safeStore.logo || null,
           stampIcon: safeStore.stampIcon || safeStore.design?.stampIcon || 'star',
-          stampsTarget: maxStamps,
-          currentStamps: 1,
+          stampsTarget: Math.min(MAX_STAMPS_PER_CARD, maxStamps),
+          currentStamps: newStampsCount,
           stampRewards: storeRewards,
           rewardTitle: safeStore.rewardTitle || safeStore.currentReward || 'Premio de Fidelidad en Tienda',
           stampCondition: safeStore.stampCondition || '1 sello por cada compra elegible',
@@ -1679,20 +1758,23 @@ export default function POSView({
         };
         updatedLoyaltyCards.push(newCard);
       } else {
-        newStampsCount = (Number(existingCard.currentStamps) || 0) + 1;
+        const baseStamps = !(Number(existingCard.completedCycles || 0) > 0)
+          ? Math.max(Number(existingCard.currentStamps) || 0, WELCOME_GIFT_STAMPS)
+          : (Number(existingCard.currentStamps) || 0);
+        newStampsCount = baseStamps + 1;
         targetStamps = existingCard.stampsTarget || maxStamps;
         updatedLoyaltyCards = updatedLoyaltyCards.map(c =>
           (c.id === existingCard.id || c.storeId === existingCard.storeId || isMatchStore(c.storeId, safeStore.id, c.storeName, safeStore.name))
             ? {
-                ...c,
-                storeId: safeStore.id,
-                storeName: safeStore.name,
-                currentStamps: newStampsCount,
-                stampsTarget: maxStamps,
-                stampRewards: storeRewards,
-                rewardTitle: safeStore.rewardTitle || c.rewardTitle,
-                lastStampAt: currentDate
-              }
+              ...c,
+              storeId: safeStore.id,
+              storeName: safeStore.name,
+              currentStamps: newStampsCount,
+              stampsTarget: maxStamps,
+              stampRewards: storeRewards,
+              rewardTitle: safeStore.rewardTitle || c.rewardTitle,
+              lastStampAt: currentDate
+            }
             : c
         );
       }
@@ -1769,13 +1851,13 @@ export default function POSView({
     }
 
     const nextStamps = Math.max(0, currentStamps - cost);
-    const updatedCards = clientCards.map(c => 
+    const updatedCards = clientCards.map(c =>
       (c.id === existingCard.id || c.storeId === existingCard.storeId || isMatchStore(c.storeId, safeStore.id, c.storeName, safeStore.name))
         ? {
-            ...c,
-            currentStamps: nextStamps,
-            lastStampAt: new Date().toISOString()
-          }
+          ...c,
+          currentStamps: nextStamps,
+          lastStampAt: new Date().toISOString()
+        }
         : c
     );
 
@@ -1835,7 +1917,7 @@ export default function POSView({
   // Cart Totals and Tax Breakdown (Bimoneda)
   const isItemsMode = billingMode === 'ITEMS';
   // El precio de venta (PVP) registrado en cada producto ya incluye el IVA
-  const cartGrossTotalUsd = isItemsMode 
+  const cartGrossTotalUsd = isItemsMode
     ? cartItems.reduce((acc, it) => acc + ((parseFloat(it.priceUsd) || 0) * (parseInt(it.quantity) || 1)), 0)
     : 0;
   const cartExemptUsd = isItemsMode
@@ -1852,15 +1934,15 @@ export default function POSView({
   const cartSubtotalUsd = cartTaxable16BaseUsd + cartExemptUsd;
 
   // Compute sale amount and points
-  const rawAmount = isItemsMode 
-    ? parseFloat(cartGrossTotalUsd.toFixed(2)) 
+  const rawAmount = isItemsMode
+    ? parseFloat(cartGrossTotalUsd.toFixed(2))
     : (parseFloat(amountInput) || 0);
 
-  const amountUsd = isItemsMode 
-    ? rawAmount 
+  const amountUsd = isItemsMode
+    ? rawAmount
     : (currency === 'USD' ? rawAmount : rawAmount / config.vesExchangeRate);
 
-  const amountVes = isItemsMode 
+  const amountVes = isItemsMode
     ? parseFloat((amountUsd * config.vesExchangeRate).toFixed(2))
     : (currency === 'VES' ? rawAmount : rawAmount * config.vesExchangeRate);
 
@@ -1869,11 +1951,11 @@ export default function POSView({
   const storeAvailableDiscountUsd = parseFloat((storeAvailablePts * config.pointValueUsd).toFixed(2));
 
   // Approved QR credit applied specifically for the currently identified client
-  const activeQrCreditUsd = (approvedQrCredit && identifiedClient && approvedQrCredit.clientId === identifiedClient.id) 
-    ? approvedQrCredit.nominalValueUsd 
+  const activeQrCreditUsd = (approvedQrCredit && identifiedClient && approvedQrCredit.clientId === identifiedClient.id)
+    ? approvedQrCredit.nominalValueUsd
     : 0;
-  const activeQrCreditPts = (approvedQrCredit && identifiedClient && approvedQrCredit.clientId === identifiedClient.id) 
-    ? approvedQrCredit.pointsCost 
+  const activeQrCreditPts = (approvedQrCredit && identifiedClient && approvedQrCredit.clientId === identifiedClient.id)
+    ? approvedQrCredit.pointsCost
     : 0;
 
   // Cupones promocionales o de bienvenida disponibles del cliente identificado en este comercio aliado
@@ -2027,7 +2109,7 @@ export default function POSView({
           hasClaimedWelcomeCoupon: true,
           welcomeConsumedAt: nowIso
         });
-      } catch (eWel) {}
+      } catch (eWel) { }
     }
 
     const newMovement = {
@@ -2126,7 +2208,7 @@ export default function POSView({
   const nominalRewardValue = (pointsToEarn * pointVal).toFixed(2);
 
   // Check duplicate invoice reference (RN-06)
-  const isDuplicateRef = invoiceRef.trim() !== '' && purchases.some(p => 
+  const isDuplicateRef = invoiceRef.trim() !== '' && purchases.some(p =>
     p.reference.trim().toUpperCase() === invoiceRef.trim().toUpperCase() && p.status !== 'ANULADA'
   );
 
@@ -2227,7 +2309,7 @@ export default function POSView({
   const handleDeleteProduct = (productId) => {
     if (window.confirm('¿Seguro que deseas eliminar este producto del catálogo?')) {
       setProducts(prev => prev.filter(p => p.id !== productId));
-      removeProduct(productId).catch(() => {});
+      removeProduct(productId).catch(() => { });
       onNotify('Producto eliminado del catálogo', 'info');
     }
   };
@@ -2329,19 +2411,22 @@ export default function POSView({
       const storeRewards = (safeStore.stampRewards && safeStore.stampRewards.length > 0)
         ? safeStore.stampRewards
         : [{ id: 'def_rew', stamps: Number(safeStore.stampsTarget || 6), title: safeStore.rewardTitle || 'Premio de Fidelidad', icon: '🎁' }];
-      const maxStamps = Math.max(...storeRewards.map(r => Number(r.stamps) || 6), Number(safeStore.stampsTarget || 6));
+      const maxStamps = Math.min(
+        MAX_STAMPS_PER_CARD,
+        Math.max(...storeRewards.map(r => Math.min(MAX_STAMPS_PER_CARD, Number(r.stamps) || 6)), Math.min(MAX_STAMPS_PER_CARD, Number(safeStore.stampsTarget || 6)))
+      );
 
       const newCard = {
         id: `CARD-${safeStore.id}-${(identifiedClient.id || 'CLI').replace(/[^a-zA-Z0-9]/g, '').slice(-4)}`,
         storeId: safeStore.id,
         storeName: safeStore.name,
         storeCategory: safeStore.category || 'Comercio Aliado',
-        cardColor: safeStore.cardColor || safeStore.design?.cardColor || '#9C382A',
-        cardGradient: safeStore.cardGradient || safeStore.design?.cardGradient || '#DE8B76',
+        cardColor: safeStore.cardColor || safeStore.design?.cardColor || '#70092B',
+        cardGradient: safeStore.cardGradient || safeStore.design?.cardGradient || '#70092B',
         logo: safeStore.logo || null,
         stampIcon: safeStore.stampIcon || safeStore.design?.stampIcon || 'star',
         stampsTarget: maxStamps,
-        currentStamps: 1, // Primer sello acreditado por su primera compra
+        currentStamps: Math.min(maxStamps, WELCOME_GIFT_STAMPS + 1), // 2 sellos de regalo + 1 sello por su primera compra
         stampRewards: storeRewards,
         rewardTitle: safeStore.rewardTitle || safeStore.currentReward || 'Premio de Fidelidad en Tienda',
         stampCondition: safeStore.stampCondition || '1 sello por cada compra elegible',
@@ -2352,29 +2437,32 @@ export default function POSView({
       updatedLoyaltyCards.push(newCard);
       cardCreatedInPurchase = true;
     } else {
-      // Ya tiene tarjeta: se incrementa 1 sello acumulativo
-      const nextStamps = (Number(existingCard.currentStamps) || 0) + 1;
+      // Ya tiene tarjeta: se incrementa 1 sello acumulativo (respetando los 2 iniciales de regalo)
+      const baseStamps = !(Number(existingCard.completedCycles || 0) > 0)
+        ? Math.max(Number(existingCard.currentStamps) || 0, WELCOME_GIFT_STAMPS)
+        : (Number(existingCard.currentStamps) || 0);
+      const nextStamps = baseStamps + 1;
       const storeRewards = (safeStore.stampRewards && safeStore.stampRewards.length > 0)
         ? safeStore.stampRewards
         : (existingCard.stampRewards || [{ id: 'def_rew', stamps: Number(existingCard.stampsTarget || 6), title: existingCard.rewardTitle || 'Premio de Fidelidad', icon: '🎁' }]);
       const maxStamps = Math.max(...storeRewards.map(r => Number(r.stamps) || 6), Number(safeStore.stampsTarget || existingCard.stampsTarget || 6));
 
-      updatedLoyaltyCards = updatedLoyaltyCards.map(c => 
+      updatedLoyaltyCards = updatedLoyaltyCards.map(c =>
         (c.id === existingCard.id || c.storeId === existingCard.storeId || isMatchStore(c.storeId, safeStore.id, c.storeName, safeStore.name))
           ? {
-              ...c,
-              storeId: safeStore.id,
-              storeName: safeStore.name,
-              cardColor: safeStore.cardColor || c.cardColor,
-              cardGradient: safeStore.cardGradient || c.cardGradient,
-              logo: safeStore.logo || c.logo,
-              stampIcon: safeStore.stampIcon || c.stampIcon,
-              stampsTarget: maxStamps,
-              stampRewards: storeRewards,
-              rewardTitle: safeStore.rewardTitle || c.rewardTitle,
-              currentStamps: nextStamps, // Acumulación continua para elegir cualquier premio
-              lastStampAt: new Date().toISOString()
-            }
+            ...c,
+            storeId: safeStore.id,
+            storeName: safeStore.name,
+            cardColor: safeStore.cardColor || c.cardColor,
+            cardGradient: safeStore.cardGradient || c.cardGradient,
+            logo: safeStore.logo || c.logo,
+            stampIcon: safeStore.stampIcon || c.stampIcon,
+            stampsTarget: maxStamps,
+            stampRewards: storeRewards,
+            rewardTitle: safeStore.rewardTitle || c.rewardTitle,
+            currentStamps: nextStamps, // Acumulación continua para elegir cualquier premio
+            lastStampAt: new Date().toISOString()
+          }
           : c
       );
     }
@@ -2392,6 +2480,20 @@ export default function POSView({
       }
       return cl;
     });
+
+    // Si la compra otorgó sello y el cliente vino referido por primera vez en este local, acreditar +1 sello al referidor
+    const updatedReferredObj = updatedClients.find(cl => cl.id === identifiedClient.id);
+    const minReqForRef = parseFloat(safeStore.minPurchaseForStamp ?? safeStore.minPurchaseUsd ?? 0) || 0;
+    if (updatedReferredObj && netAmountUsd >= minReqForRef) {
+      processReferralStampBonus({
+        referredClient: updatedReferredObj,
+        store: safeStore,
+        clients: updatedClients,
+        setClients,
+        setRedemptions,
+        onNotify
+      });
+    }
 
     const newMovements = [];
     if (effectiveManualDiscountPts > 0) {
@@ -2421,14 +2523,24 @@ export default function POSView({
       storeName: selectedStore.name,
       authorizedBy: selectedStore.manager || 'Cajero de Turno',
       date: currentDate,
-      notes: isEligible 
-        ? `Compra mayor a US$25 elegible: US$${netAmountUsd.toFixed(2)} (${netAmountVes.toFixed(2)} VES)` 
+      notes: isEligible
+        ? `Compra mayor a US$25 elegible: US$${netAmountUsd.toFixed(2)} (${netAmountVes.toFixed(2)} VES)`
         : `Compra no elegible (< US$${config.minPurchaseUsd})`
     });
 
     setPurchases([newPurchase, ...purchases]);
     setMovements([...newMovements, ...movements]);
     setClients(updatedClients);
+
+    // Si este cliente vino referido y aún no se ha premiado al referidor en esta tienda, acreditar +1 sello
+    processReferralStampBonus({
+      referredClient: updatedClientDoc,
+      store: safeStore,
+      clients: updatedClients,
+      setClients,
+      setRedemptions,
+      onNotify
+    });
     setIdentifiedClient(updatedClients.find(c => c.id === identifiedClient.id));
 
     // Si se aplicó un cupón de promoción o bienvenida en la venta, marcarlo como USADO en Firestore y memoria
@@ -2463,24 +2575,34 @@ export default function POSView({
             hasClaimedWelcomeCoupon: true,
             welcomeConsumedAt: new Date().toISOString()
           });
-        } catch (eWel) {}
+        } catch (eWel) { }
       }
     }
+
+    const updatedCardForTicket = updatedLoyaltyCards.find(c =>
+      isMatchStore(c.storeId, safeStore.id, c.storeName, safeStore.name)
+    );
+    const ticketStampsCount = updatedCardForTicket ? Number(updatedCardForTicket.currentStamps || 0) : 0;
+    const ticketStampsTarget = updatedCardForTicket ? Number(updatedCardForTicket.stampsTarget || safeStore.stampsTarget || 6) : Number(safeStore.stampsTarget || 6);
 
     // Show ticket
     setCompletedTicket({
       ...newPurchase,
       newBalance,
       newStoreBalance: newStorePts,
+      stampEarned: isEligible ? 1 : 0,
+      newStampsCount: ticketStampsCount,
+      stampsTarget: ticketStampsTarget,
+      minPurchaseUsd: storeMinPurchase,
       client: identifiedClient
     });
 
     onNotify(
       cardCreatedInPurchase
-        ? `¡Factura emitida con éxito! Se creó la Tarjeta de Fidelización de "${selectedStore.name}" con su 1er sello.`
-        : (pointsToEarn > 0 
-          ? `¡Factura emitida con éxito! +${pointsToEarn} pts de saldo acreditados (+1 sello de fidelización).`
-          : `¡Factura emitida con éxito! (monto menor a US$${storeMinPurchase.toFixed(2)} no genera sello)`),
+        ? `¡Venta registrada! Se creó la Tarjeta de Fidelización de "${selectedStore.name}" con su 1er sello.`
+        : (isEligible
+          ? `¡Venta registrada con éxito! +1 sello acreditado (${ticketStampsCount}/${ticketStampsTarget} sellos).`
+          : `¡Venta registrada! (monto menor a US$${storeMinPurchase.toFixed(2)} no genera sello)`),
       'success'
     );
 
@@ -2604,11 +2726,21 @@ export default function POSView({
       notes: `Canje en ${selectedStore.name}: ${reward.title} (-${reward.pointsCost} pts en este local)`
     };
 
-    const updatedClients = clients.map(cl => 
+    const updatedClients = clients.map(cl =>
       cl.id === identifiedClient.id ? { ...cl, pointsBalance: newBalance, storeBalances: newStoreBalances } : cl
     );
 
     setClients(updatedClients);
+
+    // Si este cliente vino referido y aún no se ha premiado al referidor en esta tienda, acreditar +1 sello
+    processReferralStampBonus({
+      referredClient: updatedClientDoc,
+      store: safeStore,
+      clients: updatedClients,
+      setClients,
+      setRedemptions,
+      onNotify
+    });
     setIdentifiedClient(updatedClients.find(c => c.id === identifiedClient.id));
     setRedemptions([newRedemption, ...redemptions]);
     setMovements([newMovement, ...movements]);
@@ -2684,8 +2816,8 @@ export default function POSView({
       return;
     }
 
-    const pointsToRevert = isTotal 
-      ? purchase.pointsEarned 
+    const pointsToRevert = isTotal
+      ? purchase.pointsEarned
       : Math.floor(purchase.pointsEarned * (retAmountNum / purchase.amountUsd));
 
     const clientToUpdate = clients.find(c => c.id === purchase.clientId);
@@ -2732,6 +2864,16 @@ export default function POSView({
 
     setPurchases(updatedPurchases);
     setClients(updatedClients);
+
+    // Si este cliente vino referido y aún no se ha premiado al referidor en esta tienda, acreditar +1 sello
+    processReferralStampBonus({
+      referredClient: updatedClientDoc,
+      store: safeStore,
+      clients: updatedClients,
+      setClients,
+      setRedemptions,
+      onNotify
+    });
     if (identifiedClient && identifiedClient.id === purchase.clientId) {
       setIdentifiedClient(updatedClients.find(c => c.id === purchase.clientId));
     }
@@ -2752,6 +2894,58 @@ export default function POSView({
   const shiftRedemptionsCount = safeStoreRedemptions.length;
   const shiftUniqueClientsCount = new Set(validStorePurchases.map(p => p.clientId)).size;
 
+  const storeReportMetrics = useMemo(() => {
+    const buckets = buildLastNDaysBuckets(7);
+    const salesByDay = {};
+    const redemptionsByDay = {};
+
+    for (const p of validStorePurchases) {
+      const day = toDayKey(p.createdAt || p.date);
+      if (day) salesByDay[day] = (salesByDay[day] || 0) + (Number(p.netAmountUsd ?? p.amountUsd) || 0);
+    }
+
+    let stampsCount = 0;
+    let rewardsClaimedCount = 0;
+    for (const r of safeStoreRedemptions) {
+      const isReward = r.type === 'STAMP_REWARD_CLAIM' || (r.rewardTitle && !String(r.rewardTitle).includes('+1 Sello'));
+      if (isReward) {
+        rewardsClaimedCount += 1;
+      } else {
+        stampsCount += 1;
+      }
+      const day = toDayKey(r.createdAt || r.dateGenerated || r.date);
+      if (day) redemptionsByDay[day] = (redemptionsByDay[day] || 0) + 1;
+    }
+
+    const barData = buckets.map((b) => ({
+      key: b.key,
+      label: b.label,
+      value: Number((salesByDay[b.key] || 0).toFixed(2)),
+      secondaryValue: redemptionsByDay[b.key] || 0
+    }));
+
+    const absentRecurrent = findAbsentRecurrentClients({
+      clients,
+      purchases: safeStorePurchases,
+      redemptions: safeStoreRedemptions,
+      storeId: safeStore.id,
+      minDaysAbsent: 10
+    });
+
+    const storeCardClientsCount = clients.filter((c) =>
+      (c.loyaltyCards || []).some((card) => isMatchStore(card.storeId, safeStore.id, card.storeName, safeStore.name))
+    ).length;
+    const activeRecentCount = Math.max(0, storeCardClientsCount - absentRecurrent.length);
+
+    return {
+      barData,
+      stampsCount,
+      rewardsClaimedCount,
+      absentRecurrent,
+      activeRecentCount
+    };
+  }, [validStorePurchases, safeStoreRedemptions, safeStorePurchases, clients, safeStore.id, safeStore.name]);
+
   const filteredShiftPurchases = safeStorePurchases.filter(p => {
     if (!shiftSearchQuery.trim()) return true;
     const q = shiftSearchQuery.toLowerCase();
@@ -2762,8 +2956,8 @@ export default function POSView({
     );
   });
 
-  const counterQrUrl = typeof window !== 'undefined' 
-    ? `${window.location.origin}/?store=${safeStore.id}&action=redeem` 
+  const counterQrUrl = typeof window !== 'undefined'
+    ? `${window.location.origin}/?store=${safeStore.id}&action=redeem`
     : `https://fidelyclub.net/?store=${safeStore.id}&action=redeem`;
 
   const cashierDisplayName = currentUser?.name || safeStore.manager || 'Cajero en Turno';
@@ -2774,10 +2968,10 @@ export default function POSView({
     .slice(0, 2)
     .toUpperCase();
 
-  const todayDateStr = new Date().toLocaleDateString('es-VE', { 
-    year: 'numeric', 
-    month: 'short', 
-    day: 'numeric' 
+  const todayDateStr = new Date().toLocaleDateString('es-VE', {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric'
   });
 
   const navModules = [
@@ -2796,7 +2990,7 @@ export default function POSView({
       icon: CreditCard,
       badge: isSubscriptionBlocked
         ? 'Corte Requerido'
-        : (subscriptionDetails.commissionOwedUsd > 0 ? `$${subscriptionDetails.commissionOwedUsd.toFixed(2)}` : null),
+        : (storeSubDetails?.commissionOwedUsd > 0 ? `$${storeSubDetails.commissionOwedUsd.toFixed(2)}` : null),
       desc: 'Comisiones por canjes y pagos'
     }
   ];
@@ -2814,7 +3008,7 @@ export default function POSView({
           width: '100%',
           minHeight: '100vh',
           minHeight: '100dvh',
-          background: '#FAF8F5',
+          background: '#F8FAFC',
           display: 'flex',
           flexDirection: 'column',
           boxSizing: 'border-box',
@@ -2850,7 +3044,7 @@ export default function POSView({
                     {safeStore.name}
                   </h2>
                   <span style={{
-                    background: 'linear-gradient(135deg, #70092B 0%, #B85D43 100%)',
+                    background: 'linear-gradient(135deg, #70092B 0%, #8E153D 100%)',
                     color: '#FFFFFF',
                     borderRadius: '9999px',
                     padding: '1px 7px',
@@ -2872,7 +3066,7 @@ export default function POSView({
               type="button"
               onClick={() => {
                 setIsMobilePosMode(false);
-                try { localStorage.setItem('fidely_pos_mobile_mode', 'false'); } catch (e) {}
+                try { localStorage.setItem('fidely_pos_mobile_mode', 'false'); } catch (e) { }
               }}
               style={{
                 display: 'inline-flex',
@@ -2880,7 +3074,7 @@ export default function POSView({
                 gap: '5px',
                 padding: '6px 12px',
                 borderRadius: '9999px',
-                background: '#FAF8F5',
+                background: '#F8FAFC',
                 color: 'var(--c-primary, #70092B)',
                 border: '1.5px solid rgba(156, 56, 42, 0.25)',
                 fontWeight: 800,
@@ -2920,7 +3114,7 @@ export default function POSView({
                 style={{
                   padding: '6px 12px',
                   borderRadius: '8px',
-                  background: 'linear-gradient(135deg, #70092B 0%, #B85D43 100%)',
+                  background: 'linear-gradient(135deg, #70092B 0%, #8E153D 100%)',
                   color: '#FFFFFF',
                   border: 'none',
                   fontSize: '0.72rem',
@@ -3005,7 +3199,7 @@ export default function POSView({
                   padding: '11px 8px',
                   borderRadius: '12px',
                   border: 'none',
-                  background: mobilePosTab === 'QR' ? 'linear-gradient(135deg, #70092B 0%, #B85D43 100%)' : 'transparent',
+                  background: mobilePosTab === 'QR' ? 'linear-gradient(135deg, #70092B 0%, #8E153D 100%)' : 'transparent',
                   color: mobilePosTab === 'QR' ? '#FFFFFF' : '#475569',
                   fontWeight: 800,
                   fontSize: '0.86rem',
@@ -3029,7 +3223,7 @@ export default function POSView({
                   padding: '11px 8px',
                   borderRadius: '12px',
                   border: 'none',
-                  background: mobilePosTab === 'REQUESTS' ? 'linear-gradient(135deg, #70092B 0%, #B85D43 100%)' : 'transparent',
+                  background: mobilePosTab === 'REQUESTS' ? 'linear-gradient(135deg, #70092B 0%, #8E153D 100%)' : 'transparent',
                   color: mobilePosTab === 'REQUESTS' ? '#FFFFFF' : '#475569',
                   fontWeight: 800,
                   fontSize: '0.86rem',
@@ -3101,7 +3295,7 @@ export default function POSView({
                         gap: '6px',
                         padding: '3px 10px',
                         borderRadius: '9999px',
-                        background: 'var(--c-secondary-soft, #FAF8F5)',
+                        background: 'var(--c-secondary-soft, #F8FAFC)',
                         color: 'var(--c-primary, #70092B)',
                         fontWeight: 800,
                         fontSize: '0.72rem'
@@ -3149,7 +3343,7 @@ export default function POSView({
                         gridColumn: 'span 2',
                         padding: '10px 14px',
                         borderRadius: '12px',
-                        background: 'linear-gradient(135deg, #70092B 0%, #B85D43 100%)',
+                        background: 'linear-gradient(135deg, #70092B 0%, #8E153D 100%)',
                         color: '#FFFFFF',
                         border: 'none',
                         fontWeight: 800,
@@ -3173,7 +3367,7 @@ export default function POSView({
                       style={{
                         padding: '9px 12px',
                         borderRadius: '12px',
-                        background: '#FAF8F5',
+                        background: '#F8FAFC',
                         color: 'var(--text-main, #1C1917)',
                         border: '1px solid var(--border-subtle, #EDE2D5)',
                         fontWeight: 700,
@@ -3198,7 +3392,7 @@ export default function POSView({
                       style={{
                         padding: '9px 12px',
                         borderRadius: '12px',
-                        background: '#FAF8F5',
+                        background: '#F8FAFC',
                         color: 'var(--text-main, #1C1917)',
                         border: '1px solid var(--border-subtle, #EDE2D5)',
                         fontWeight: 700,
@@ -3312,7 +3506,7 @@ export default function POSView({
                         gap: '7px',
                         padding: '11px 22px',
                         borderRadius: '9999px',
-                        background: 'linear-gradient(135deg, #70092B 0%, #B85D43 100%)',
+                        background: 'linear-gradient(135deg, #70092B 0%, #8E153D 100%)',
                         color: '#FFFFFF',
                         border: 'none',
                         fontWeight: 800,
@@ -3358,15 +3552,15 @@ export default function POSView({
                     </div>
 
                     {pendingRedemptionsForStore.map(req => {
-                      const reqClient = clients.find(c => 
-                        c.id === req.clientId || 
+                      const reqClient = clients.find(c =>
+                        c.id === req.clientId ||
                         (c.cedula && req.clientDocId && String(c.cedula).trim() === String(req.clientDocId).trim())
                       );
                       const clientCard = (reqClient?.loyaltyCards || []).find(c => isMatchStore(c.storeId, safeStore.id, c.storeName, safeStore.name));
                       const currentStamps = clientCard ? Number(clientCard.currentStamps || 0) : Number(req.currentStamps || 0);
                       const targetStamps = clientCard ? Number(clientCard.stampsTarget || safeStore.stampsTarget || 6) : Number(req.stampsTarget || safeStore.stampsTarget || 6);
-                      const isRewardClaim = req.type === 'STAMP_REWARD_CLAIM' || 
-                        req.isRewardClaim === true || 
+                      const isRewardClaim = req.type === 'STAMP_REWARD_CLAIM' ||
+                        req.isRewardClaim === true ||
                         req.claimType === 'REWARD' ||
                         (Boolean(req.rewardTitle) && !req.rewardTitle.includes('+1 Sello') && req.isStampRequest !== true && req.type !== 'STAMP_REQUEST');
                       const isStamp = !isRewardClaim && (req.type === 'STAMP_REQUEST' || req.isStampRequest === true || req.rewardTitle?.includes('+1 Sello'));
@@ -3391,9 +3585,9 @@ export default function POSView({
                               width: '46px',
                               height: '46px',
                               borderRadius: '50%',
-                              background: isRewardClaim 
-                                ? 'linear-gradient(135deg, #16A34A 0%, #15803D 100%)' 
-                                : 'linear-gradient(135deg, #70092B 0%, #DE8B76 100%)',
+                              background: isRewardClaim
+                                ? 'linear-gradient(135deg, #16A34A 0%, #15803D 100%)'
+                                : 'linear-gradient(135deg, #70092B 0%, #70092B 100%)',
                               color: '#FFFFFF',
                               display: 'flex',
                               alignItems: 'center',
@@ -3413,7 +3607,7 @@ export default function POSView({
                                 </strong>
                                 {req.clientDocId && (
                                   <span style={{
-                                    background: 'var(--c-secondary-soft, #FAF8F5)',
+                                    background: 'var(--c-secondary-soft, #F8FAFC)',
                                     color: 'var(--c-primary, #70092B)',
                                     fontSize: '0.70rem',
                                     fontWeight: 800,
@@ -3451,7 +3645,7 @@ export default function POSView({
                             </div>
                           ) : (
                             <div style={{
-                              background: '#FAF8F5',
+                              background: '#F8FAFC',
                               borderRadius: '12px',
                               padding: '10px 12px',
                               border: '1px solid var(--border-subtle, #EDE2D5)'
@@ -3597,7 +3791,7 @@ export default function POSView({
                 flex: 1,
                 padding: '9px 12px',
                 borderRadius: '12px',
-                background: '#FAF8F5',
+                background: '#F8FAFC',
                 color: 'var(--text-main, #1C1917)',
                 border: '1px solid var(--border-subtle, #EDE2D5)',
                 fontWeight: 800,
@@ -3617,7 +3811,7 @@ export default function POSView({
               type="button"
               onClick={() => {
                 setIsMobilePosMode(false);
-                try { localStorage.setItem('fidely_pos_mobile_mode', 'false'); } catch (e) {}
+                try { localStorage.setItem('fidely_pos_mobile_mode', 'false'); } catch (e) { }
               }}
               style={{
                 padding: '9px 14px',
@@ -3729,4999 +3923,4582 @@ export default function POSView({
         </div>
       ) : (
         <>
-      {/* Mobile Drawer Backdrop */}
-      {isSidebarOpen && (
-        <div 
-          className="pos-sidebar-backdrop" 
-          onClick={() => setIsSidebarOpen(false)}
-        />
-      )}
-
-      {/* 1. DEDICATED POS SIDEBAR */}
-      <aside className={`pos-sidebar ${isSidebarOpen ? 'is-open' : ''}`}>
-        {/* Brand Header */}
-        <div className="pos-sidebar-header">
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <img src="/fidely.png" alt="fidely" style={{ width: '26px', height: '26px', objectFit: 'contain' }} />
-              <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
-                  <span style={{ fontFamily: 'var(--font-heading)', fontSize: '1.1rem', fontWeight: 800, letterSpacing: '-0.02em', color: 'var(--text-main)' }}>
-                    fidely
-                  </span>
-                  <span style={{
-                    fontSize: '0.58rem',
-                    fontWeight: 800,
-                    background: 'linear-gradient(135deg, #DE8B76 0%, #9C382A 100%)',
-                    color: '#FFFFFF',
-                    padding: '1px 5px',
-                    borderRadius: '5px',
-                    letterSpacing: '0.04em'
-                  }}>
-                    POS
-                  </span>
-                </div>
-                <div style={{ fontSize: '0.62rem', color: 'var(--text-muted)', fontWeight: 600 }}>
-                  Terminal de Punto de Venta
-                </div>
-              </div>
-            </div>
-
-            {/* Botón para cerrar sidebar en móvil */}
-            <button
-              type="button"
-              className="pos-sidebar-close-btn"
+          {/* Mobile Drawer Backdrop */}
+          {isSidebarOpen && (
+            <div
+              className="pos-sidebar-backdrop"
               onClick={() => setIsSidebarOpen(false)}
-              aria-label="Cerrar Menú"
-            >
-              <X size={16} />
-            </button>
-          </div>
-        </div>
-
-        {/* Active Store Chip & Branch Selector */}
-        <div className="pos-sidebar-store-card">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-            <span style={{ fontSize: '0.62rem', textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--text-muted)', fontWeight: 800 }}>
-              Comercio Activo
-            </span>
-            <div 
-              style={{ display: 'flex', alignItems: 'center', gap: '4px', cursor: onOpenFirebaseModal ? 'pointer' : 'default' }}
-              onClick={onOpenFirebaseModal}
-              title="Estado de sincronización en la nube"
-            >
-              <span className="pos-pulse-dot" />
-              <span style={{ fontSize: '0.62rem', fontWeight: 700, color: '#15803D' }}>En Línea</span>
-            </div>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
-            <StoreLogoBadge store={currentStoreObj} size={34} showCategoryBadge={false} />
-            <div style={{ minWidth: 0, flex: 1 }}>
-              <div style={{ fontWeight: 800, fontSize: '0.82rem', color: 'var(--text-main)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', lineHeight: 1.2 }}>
-                {currentStoreObj.name}
-              </div>
-              <div style={{ fontSize: '0.64rem', color: 'var(--c-primary)', fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                {currentStoreObj.category || 'Boutique / Comercio'}
-              </div>
-            </div>
-          </div>
-
-          <div style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '5px',
-            padding: '4px 7px',
-            borderRadius: '7px',
-            background: '#FFFFFF',
-            border: '1px solid #EEDCD5',
-            marginBottom: '6px',
-            fontSize: '0.66rem'
-          }}>
-            <span style={{ fontSize: '0.74rem' }}>📍</span>
-            <span style={{ fontWeight: 600, color: 'var(--text-main)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-              {currentStoreObj.city || 'Caracas'}{currentStoreObj.address ? ` • ${currentStoreObj.address}` : ''}
-            </span>
-          </div>
-
-          <div 
-            onClick={() => {
-              setShowStoreProfileModal(true);
-              setIsSidebarOpen(false);
-            }}
-            style={{
-              padding: '4px 8px',
-              borderRadius: '7px',
-              background: isCardConfigured ? '#F0FDF4' : '#FFFBEB',
-              border: `1px solid ${isCardConfigured ? '#BBF7D0' : '#FDE68A'}`,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              cursor: 'pointer'
-            }}
-            title="Configurar diseño de tarjeta de sellos y recompensas"
-          >
-            <span style={{ fontSize: '0.66rem', fontWeight: 800, color: isCardConfigured ? '#166534' : '#92400E' }}>
-              {isCardConfigured ? '🎯 Tarjeta Configurada' : '🎨 Diseñar Tarjeta'}
-            </span>
-            <span style={{ fontSize: '0.62rem', color: isCardConfigured ? '#166534' : '#92400E', fontWeight: 700, textDecoration: 'underline' }}>
-              Editar ➔
-            </span>
-          </div>
-        </div>
-
-        {/* Navigation Items */}
-        <nav className="pos-sidebar-nav">
-          <div style={{ fontSize: '0.60rem', fontWeight: 600, color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.06em', padding: '0 6px 2px' }}>
-            Módulos del Terminal
-          </div>
-          {navModules.map(mod => {
-            const Icon = mod.icon;
-            const isActive = activeTab === mod.id;
-            return (
-              <button
-                key={mod.id}
-                type="button"
-                className={`pos-nav-btn ${isActive ? 'is-active' : ''} ${mod.desktopOnly ? 'hide-on-mobile' : ''}`}
-                style={mod.isMobileCta ? {
-                  background: 'linear-gradient(135deg, rgba(112, 9, 43, 0.08) 0%, rgba(156, 56, 42, 0.08) 100%)',
-                  border: '1.5px solid rgba(112, 9, 43, 0.25)',
-                  marginBottom: '6px'
-                } : undefined}
-                onClick={() => {
-                  if (mod.id === 'MOBILE_POS') {
-                    setIsMobilePosMode(true);
-                    try { localStorage.setItem('fidely_pos_mobile_mode', 'true'); } catch (e) {}
-                    setIsSidebarOpen(false);
-                    return;
-                  }
-                  setActiveTab(mod.id);
-                  setIsSidebarOpen(false);
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: 1, minWidth: 0 }}>
-                  <div className={`pos-nav-icon ${isActive ? 'is-active' : ''}`}>
-                    <Icon size={15} strokeWidth={isActive ? 2.1 : 1.6} />
-                  </div>
-                  <div style={{ textAlign: 'left', minWidth: 0, flex: 1 }}>
-                    <div className="pos-nav-title">{mod.label}</div>
-                    <div className="pos-nav-desc">{mod.desc}</div>
-                  </div>
-                </div>
-
-                {Boolean(mod.badge) && (
-                  <span className="pos-nav-badge" style={typeof mod.badge === 'string' ? { background: '#EF4444', color: '#FFFFFF', fontSize: '0.65rem', padding: '2px 6px', borderRadius: '6px' } : undefined}>
-                    {mod.badge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-
-          {/* Botón de Guía y Beneficios para el Comercio */}
-          <div style={{ padding: '4px 2px 0', marginTop: 'auto' }}>
-            <button
-              type="button"
-              onClick={() => {
-                setShowStoreOnboarding(true);
-                setIsSidebarOpen(false);
-              }}
-              style={{
-                width: '100%',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '7px',
-                padding: '6px 8px',
-                borderRadius: '8px',
-                background: 'linear-gradient(135deg, rgba(222, 139, 118, 0.12) 0%, rgba(156, 56, 42, 0.05) 100%)',
-                border: '1px solid rgba(222, 139, 118, 0.28)',
-                color: 'var(--c-primary)',
-                cursor: 'pointer',
-                textAlign: 'left',
-                transition: 'all 0.15s ease'
-              }}
-              title="Aprende cómo funciona tu tarjeta de sellos digital, aprobación de QR y beneficios"
-            >
-              <div style={{
-                width: '22px',
-                height: '22px',
-                borderRadius: '6px',
-                background: '#FFFFFF',
-                border: '1px solid #EEDCD5',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                flexShrink: 0
-              }}>
-                <Sparkles size={12} color="var(--c-primary)" />
-              </div>
-              <div style={{ overflow: 'hidden', flex: 1 }}>
-                <div style={{ fontSize: '0.70rem', fontWeight: 500, color: 'var(--text-main)', lineHeight: 1.15 }}>
-                  Guía del Comercio
-                </div>
-                <div style={{ fontSize: '0.58rem', color: 'var(--c-primary)', fontWeight: 500 }}>
-                  Ver funcionamiento ➔
-                </div>
-              </div>
-            </button>
-          </div>
-        </nav>
-
-        {/* Sidebar Footer: BCV Rate & Cashier Shift Card */}
-        <div className="pos-sidebar-footer">
-          {/* Subscription Status Card ($5 BCV tras período de prueba) */}
-          {(() => {
-            const sub = getStoreSubscriptionDetails(currentStoreObj, config, dolarRateInfo);
-            const isBlockedOrUnpaid = !sub.isExempt && !sub.isPaidActive && !sub.isInTrial;
-
-            return (
-              <div 
-                onClick={() => {
-                  if (isBlockedOrUnpaid) {
-                    setActiveTab('MEMBERSHIP');
-                  }
-                }}
-                style={{
-                  background: sub.isExempt ? '#EFF6FF' : (sub.isPaidActive ? '#F0FDF4' : (isBlockedOrUnpaid ? '#FEF2F2' : '#FFFBEB')),
-                  border: `1px solid ${sub.isExempt ? '#BFDBFE' : (sub.isPaidActive ? '#BBF7D0' : (isBlockedOrUnpaid ? '#FECACA' : '#FDE68A'))}`,
-                  borderRadius: '8px',
-                  padding: '5px 8px',
-                  marginBottom: '4px',
-                  cursor: isBlockedOrUnpaid ? 'pointer' : 'default'
-                }}
-                title={isBlockedOrUnpaid ? 'Haz clic para ver opciones de pago de membresía ($5 BCV)' : undefined}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <span style={{
-                    fontSize: '0.58rem',
-                    fontWeight: 800,
-                    textTransform: 'uppercase',
-                    letterSpacing: '0.04em',
-                    color: sub.isExempt ? '#1E40AF' : (sub.isPaidActive ? '#15803D' : (isBlockedOrUnpaid ? '#DC2626' : '#92400E'))
-                  }}>
-                    {sub.isExempt ? 'Plan Cortesía' : (sub.isPaidActive ? 'Suscripción Activa' : (isBlockedOrUnpaid ? '🔒 Pago Requerido' : 'Prueba Gratuita'))}
-                  </span>
-                  <span style={{ fontSize: '0.64rem' }}>
-                    {sub.isExempt ? '🛡️' : (sub.isPaidActive ? '⭐' : (isBlockedOrUnpaid ? '🔒' : '🎁'))}
-                  </span>
-                </div>
-                <div style={{ fontSize: '0.70rem', fontWeight: 800, color: '#1E293B', marginTop: '1px', lineHeight: 1.2 }}>
-                  {sub.isExempt
-                    ? 'Acceso Exento'
-                    : (sub.isPaidActive
-                        ? `Al día (${sub.paidUntil?.toLocaleDateString('es-VE') || 'Activo'})`
-                        : (isBlockedOrUnpaid
-                            ? 'Membresía por activar'
-                            : `Quedan ${sub.trialDaysRemaining} días gratis`))}
-                </div>
-                {!sub.isExempt && (
-                  <div style={{ fontSize: '0.58rem', color: isBlockedOrUnpaid ? '#DC2626' : '#64748B', marginTop: '1px', fontWeight: isBlockedOrUnpaid ? 700 : 400 }}>
-                    {sub.isPaidActive ? 'Plan: $5 USD / mes' : (isBlockedOrUnpaid ? `Pagar $${sub.priceUsd} a tasa BCV ➔` : 'Luego: $5 USD a tasa BCV')}
-                  </div>
-                )}
-              </div>
-            );
-          })()}
-
-          {/* Exchange Rate Card (Compact single-line) */}
-          <div className="pos-rate-box" style={{ padding: '4px 8px', marginBottom: '4px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ fontSize: '0.62rem', color: 'var(--text-muted)', fontWeight: 700 }}>
-                Tasa Oficial BCV:
-              </span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                <span style={{ fontSize: '0.74rem', fontWeight: 800, color: 'var(--text-main)' }}>
-                  {config.vesExchangeRate ? `${config.vesExchangeRate} VES` : 'Calculando...'}
-                </span>
-                {onRefreshDolarRate && (
-                  <button
-                    type="button"
-                    onClick={onRefreshDolarRate}
-                    disabled={isFetchingRate}
-                    className="pos-rate-refresh-btn"
-                    style={{ padding: '2px', cursor: 'pointer' }}
-                    title="Actualizar tasa BCV"
-                  >
-                    <RefreshCw size={11} className={isFetchingRate ? 'spin-animation' : ''} />
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Cashier Info Card & Logout */}
-          <div className="pos-cashier-card" style={{ padding: '5px 8px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
-              <div className="pos-cashier-avatar" style={{ width: '28px', height: '28px', fontSize: '0.70rem', flexShrink: 0 }}>
-                {cashierInitials}
-              </div>
-              <div style={{ overflow: 'hidden', minWidth: 0 }}>
-                <div style={{ fontWeight: 800, fontSize: '0.72rem', color: 'var(--text-main)', whiteSpace: 'nowrap', textOverflow: 'ellipsis', overflow: 'hidden', lineHeight: 1.2 }}>
-                  {cashierDisplayName}
-                </div>
-                <div style={{ fontSize: '0.60rem', color: 'var(--c-primary)', fontWeight: 700 }}>
-                  Cajero en Turno
-                </div>
-              </div>
-            </div>
-
-            {onLogout && (
-              <button
-                type="button"
-                onClick={onLogout}
-                className="pos-logout-btn"
-                style={{ width: '28px', height: '28px', flexShrink: 0 }}
-                title="Cerrar turno / Salir del terminal"
-              >
-                <LogOut size={14} />
-              </button>
-            )}
-          </div>
-        </div>
-      </aside>
-
-      {/* 2. MAIN TERMINAL WORKSPACE */}
-      <div className="pos-main-workspace">
-        {/* Workspace Top Header Bar */}
-        <header className="pos-topbar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
-            <button
-              type="button"
-              className="pos-mobile-menu-trigger"
-              onClick={() => setIsSidebarOpen(true)}
-              aria-label="Abrir Menú de Terminal"
-            >
-              <Menu size={20} />
-            </button>
-
-            <div style={{ minWidth: 0, flex: 1 }}>
-              <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)', fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                {safeStore.name} • {safeStore.city || 'Sede'}
-              </div>
-              <h1 className="pos-topbar-title" style={{ fontSize: '1.20rem', fontWeight: 800, color: 'var(--text-main)', margin: 0, lineHeight: 1.2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                {navModules.find(m => m.id === activeTab)?.label || 'Terminal POS'}
-              </h1>
-            </div>
-          </div>
-
-          {/* Right Fast Action Buttons */}
-          <div className="pos-topbar-actions" style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
-            {/* Botón Ir a POS Móvil (Modo Mostrador) */}
-            <button
-              type="button"
-              onClick={() => {
-                setIsMobilePosMode(true);
-                try { localStorage.setItem('fidely_pos_mobile_mode', 'true'); } catch (e) {}
-              }}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '6px',
-                padding: '6px 14px',
-                fontSize: '0.80rem',
-                fontWeight: 800,
-                background: 'linear-gradient(135deg, #70092B 0%, #B85D43 100%)',
-                color: '#FFFFFF',
-                borderRadius: '9999px',
-                border: 'none',
-                cursor: 'pointer',
-                boxShadow: '0 2px 10px rgba(112, 9, 43, 0.3)',
-                whiteSpace: 'nowrap'
-              }}
-              title="Abrir área simplificada para teléfonos y mostrador"
-            >
-              <Smartphone size={14} />
-              <span>POS Móvil</span>
-              {pendingRedemptionsForStore.length > 0 && (
-                <span style={{
-                  background: '#EF4444',
-                  color: '#FFFFFF',
-                  borderRadius: '9999px',
-                  padding: '1px 6px',
-                  fontSize: '0.65rem',
-                  fontWeight: 900
-                }}>
-                  {pendingRedemptionsForStore.length}
-                </span>
-              )}
-              <span style={{ opacity: 0.9, fontSize: '0.85rem' }}>→</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowStoreOnboarding(true)}
-              className="btn btn-secondary pos-action-btn hide-on-mobile"
-              style={{
-                padding: '7px 11px',
-                fontSize: '0.78rem',
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '5px',
-                border: '1.5px solid rgba(222, 139, 118, 0.4)',
-                background: '#FAF8F5',
-                color: 'var(--c-primary, #70092B)',
-                fontWeight: 800
-              }}
-              title="Iniciar o repetir el tour guiado del panel"
-            >
-              <Sparkles size={14} color="var(--c-primary)" />
-              <span className="pos-btn-text">🚀 Tour Guiado</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowStoreProfileModal(true)}
-              className="btn pos-action-btn hide-on-mobile"
-              style={{
-                padding: '7px 11px',
-                fontSize: '0.78rem',
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '5px',
-                background: 'var(--c-primary, #70092B)',
-                color: '#FFFFFF',
-                border: 'none',
-                fontWeight: 800,
-                boxShadow: '0 2px 6px rgba(156, 56, 42, 0.2)'
-              }}
-              title="Diseñar tarjeta de fidelidad, sellos y premios"
-            >
-              <Palette size={14} />
-              <span className="pos-btn-text">🎨 Tarjeta & Sellos</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowPosCameraScanner(true)}
-              className="btn btn-secondary pos-action-btn hide-on-mobile"
-              style={{ padding: '7px 10px', fontSize: '0.78rem', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-              title="Escanear tarjeta QR del cliente con cámara"
-            >
-              <Camera size={14} color="var(--c-primary)" />
-              <span className="pos-btn-text">Escanear</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab('QR_DISPLAY')}
-              className={`btn pos-action-btn ${activeTab === 'QR_DISPLAY' ? 'btn-accent' : 'btn-outline'}`}
-              style={{ padding: '7px 10px', fontSize: '0.78rem', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-              title="Ver código QR para que los clientes escaneen"
-            >
-              <QrCode size={14} />
-              <span className="pos-btn-text">QR</span>
-            </button>
-          </div>
-        </header>
-
-        {/* Workspace Body Area */}
-        <div className="pos-workspace-content">
-
-          {/* COMUNICADO OFICIAL DE ADMINISTRACIÓN (DESKTOP / WEB POS) */}
-          {activeAdminAlert && (
-            <div style={{
-              background: 'linear-gradient(135deg, rgba(112, 9, 43, 0.08) 0%, rgba(184, 93, 67, 0.12) 100%)',
-              border: '1.5px solid var(--c-primary, #70092B)',
-              borderRadius: '16px',
-              padding: '16px 20px',
-              marginBottom: '20px',
-              display: 'flex',
-              alignItems: 'flex-start',
-              justifyContent: 'space-between',
-              gap: '14px',
-              boxShadow: '0 4px 16px rgba(112, 9, 43, 0.08)',
-              animation: 'posFadeInBackdrop 0.25s ease-out'
-            }}>
-              <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', minWidth: 0, flex: 1 }}>
-                <div style={{
-                  width: '38px',
-                  height: '38px',
-                  borderRadius: '10px',
-                  background: 'var(--c-primary, #70092B)',
-                  color: '#FFFFFF',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  flexShrink: 0
-                }}>
-                  <Megaphone size={20} />
-                </div>
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                    <span style={{
-                      fontSize: '0.68rem',
-                      fontWeight: 800,
-                      textTransform: 'uppercase',
-                      letterSpacing: '0.5px',
-                      color: 'var(--c-primary, #70092B)',
-                      background: '#FFFFFF',
-                      padding: '2px 8px',
-                      borderRadius: '9999px',
-                      border: '1px solid var(--c-primary)'
-                    }}>
-                      📢 Comunicado Oficial de Administración
-                    </span>
-                    <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                      {new Date(activeAdminAlert.sentAt || Date.now()).toLocaleString('es-VE')}
-                    </span>
-                  </div>
-                  <h4 style={{ margin: '6px 0 2px', fontSize: '1.05rem', fontWeight: 800, color: 'var(--text-main)' }}>
-                    {activeAdminAlert.title}
-                  </h4>
-                  <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--text-main)', lineHeight: 1.45 }}>
-                    {activeAdminAlert.body}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => handleDismissAdminAlert(activeAdminAlert.id)}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  cursor: 'pointer',
-                  color: 'var(--text-muted)',
-                  padding: '4px',
-                  borderRadius: '6px'
-                }}
-                title="Cerrar comunicado"
-              >
-                <X size={18} />
-              </button>
-            </div>
+            />
           )}
 
-          {/* CHECKLIST DE PRIMEROS PASOS DEL COMERCIO (ONBOARDING INTERACTIVO) */}
-          {showSetupChecklist && !isSubscriptionBlocked && activeTab !== 'MEMBERSHIP' && (
-            <div style={{
-              background: '#FFFFFF',
-              border: '1.5px solid #EAE3D9',
-              borderRadius: '18px',
-              padding: '16px 20px',
-              marginBottom: '20px',
-              boxShadow: '0 4px 18px rgba(0,0,0,0.04)',
-              position: 'relative'
-            }}>
-              {/* Header con Barra de Progreso y Acciones */}
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap', marginBottom: '12px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                  <div style={{
-                    width: '38px',
-                    height: '38px',
-                    borderRadius: '10px',
-                    background: completedStepsCount === 3 ? 'linear-gradient(135deg, #10B981 0%, #059669 100%)' : 'linear-gradient(135deg, var(--c-primary) 0%, #70092B 100%)',
-                    color: '#FFFFFF',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    fontWeight: 900,
-                    fontSize: '1.1rem',
-                    flexShrink: 0
-                  }}>
-                    {completedStepsCount === 3 ? '🎉' : '🚀'}
-                  </div>
-                  <div>
-                    <div style={{ fontSize: '0.92rem', fontWeight: 900, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      <span>Primeros Pasos de tu Tienda</span>
-                      <span style={{
-                        fontSize: '0.68rem',
-                        fontWeight: 800,
-                        background: completedStepsCount === 3 ? '#DCFCE7' : 'rgba(222, 139, 118, 0.14)',
-                        color: completedStepsCount === 3 ? '#166534' : 'var(--c-primary)',
-                        padding: '2px 8px',
-                        borderRadius: '9999px',
-                        border: `1px solid ${completedStepsCount === 3 ? '#86EFAC' : 'rgba(222, 139, 118, 0.3)'}`
-                      }}>
-                        {completedStepsCount} de 3 completados
-                      </span>
-                    </div>
-                    <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-                      {storeSubDetails.isInTrial
-                        ? `🎁 Tienes ${storeSubDetails.trialDaysRemaining} días de prueba gratuita activa (hasta el ${storeSubDetails.trialEndsAt ? storeSubDetails.trialEndsAt.toLocaleDateString('es-VE') : 'activo'}). Sigue estos 3 pasos para activar a tus clientes:`
-                        : 'Sigue estos 3 pasos esenciales para activar la fidelización en tu mostrador:'}
-                    </div>
-                  </div>
-                </div>
-
+          {/* 1. DEDICATED POS SIDEBAR */}
+          <aside className={`pos-sidebar ${isSidebarOpen ? 'is-open' : ''}`}>
+            {/* Brand Header */}
+            <div className="pos-sidebar-header">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <button
-                    type="button"
-                    onClick={() => setShowStoreOnboarding(true)}
-                    style={{
-                      padding: '5px 10px',
-                      fontSize: '0.72rem',
-                      fontWeight: 700,
-                      background: '#FAF8F5',
-                      border: '1px solid #EAE3D9',
-                      borderRadius: '8px',
-                      color: 'var(--text-main)',
-                      cursor: 'pointer',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '4px'
-                    }}
-                    title="Ver guía interactiva de bienvenida"
-                  >
-                    <span>✨ Ver Guía</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowSetupChecklist(false);
-                      try {
-                        localStorage.setItem(`fidely_hide_setup_checklist_${currentStoreObj?.id}`, 'true');
-                      } catch (e) {}
-                    }}
-                    style={{
-                      background: 'none',
-                      border: 'none',
-                      color: 'var(--text-muted)',
-                      cursor: 'pointer',
-                      fontSize: '0.82rem',
-                      padding: '4px 8px',
-                      borderRadius: '6px'
-                    }}
-                    title="Ocultar checklist de primeros pasos"
-                  >
-                    ✕
-                  </button>
-                </div>
-              </div>
-
-              {/* Barra de progreso visual */}
-              <div style={{ height: '6px', background: '#F1F5F9', borderRadius: '9999px', overflow: 'hidden', marginBottom: '14px' }}>
-                <div style={{
-                  height: '100%',
-                  width: `${(completedStepsCount / 3) * 100}%`,
-                  background: completedStepsCount === 3
-                    ? 'linear-gradient(90deg, #10B981 0%, #059669 100%)'
-                    : 'linear-gradient(90deg, var(--c-primary) 0%, #9C382A 100%)',
-                  transition: 'width 0.4s ease'
-                }} />
-              </div>
-
-              {/* 3 Pasos en Grid */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '10px' }}>
-                
-                {/* Paso 1: Configurar Tarjeta */}
-                <div style={{
-                  background: isCardConfigured ? '#F0FDF4' : '#FAF8F5',
-                  border: `1.5px solid ${isCardConfigured ? '#BBF7D0' : '#EAE3D9'}`,
-                  borderRadius: '12px',
-                  padding: '12px 14px',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  justifyContent: 'space-between',
-                  gap: '8px'
-                }}>
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '3px' }}>
-                      <span style={{ fontSize: '0.68rem', fontWeight: 800, color: isCardConfigured ? '#166534' : 'var(--text-muted)' }}>
-                        PASO 1
-                      </span>
-                      {isCardConfigured ? (
-                        <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#166534' }}>
-                          ✓ Listo
-                        </span>
-                      ) : (
-                        <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#D97706' }}>
-                          Pendiente
-                        </span>
-                      )}
-                    </div>
-                    <div style={{ fontSize: '0.82rem', fontWeight: 800, color: 'var(--text-main)', lineHeight: 1.25 }}>
-                      Personaliza tu Tarjeta
-                    </div>
-                    <div style={{ fontSize: '0.70rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-                      Colores de marca, ícono del sello y meta de visitas.
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowStoreProfileModal(true)}
-                    style={{
-                      width: '100%',
-                      padding: '6px 10px',
-                      fontSize: '0.72rem',
-                      fontWeight: 800,
-                      borderRadius: '8px',
-                      border: 'none',
-                      background: isCardConfigured ? '#DCFCE7' : 'var(--c-primary)',
-                      color: isCardConfigured ? '#166534' : '#FFFFFF',
-                      cursor: 'pointer'
-                    }}
-                  >
-                    {isCardConfigured ? 'Editar Tarjeta' : '🎨 Diseñar Tarjeta Ahora'}
-                  </button>
-                </div>
-
-                {/* Paso 2: Imprimir QR */}
-                <div style={{
-                  background: hasDownloadedQr ? '#F0FDF4' : '#FAF8F5',
-                  border: `1.5px solid ${hasDownloadedQr ? '#BBF7D0' : '#EAE3D9'}`,
-                  borderRadius: '12px',
-                  padding: '12px 14px',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  justifyContent: 'space-between',
-                  gap: '8px'
-                }}>
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '3px' }}>
-                      <span style={{ fontSize: '0.68rem', fontWeight: 800, color: hasDownloadedQr ? '#166534' : 'var(--text-muted)' }}>
-                        PASO 2
-                      </span>
-                      {hasDownloadedQr ? (
-                        <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#166534' }}>
-                          ✓ Listo
-                        </span>
-                      ) : (
-                        <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#D97706' }}>
-                          Pendiente
-                        </span>
-                      )}
-                    </div>
-                    <div style={{ fontSize: '0.82rem', fontWeight: 800, color: 'var(--text-main)', lineHeight: 1.25 }}>
-                      Código QR de Mostrador
-                    </div>
-                    <div style={{ fontSize: '0.70rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-                      Exhibe tu QR para que los clientes lo escaneen al pagar.
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveTab('QR_DISPLAY');
-                      setHasDownloadedQr(true);
-                      try {
-                        localStorage.setItem(`fidely_qr_printed_${currentStoreObj?.id}`, 'true');
-                      } catch (e) {}
-                    }}
-                    style={{
-                      width: '100%',
-                      padding: '6px 10px',
-                      fontSize: '0.72rem',
-                      fontWeight: 800,
-                      borderRadius: '8px',
-                      border: 'none',
-                      background: hasDownloadedQr ? '#DCFCE7' : '#0F766E',
-                      color: hasDownloadedQr ? '#166534' : '#FFFFFF',
-                      cursor: 'pointer'
-                    }}
-                  >
-                    {hasDownloadedQr ? 'Ver QR Mostrador' : '🖨️ Ver / Imprimir Cartel'}
-                  </button>
-                </div>
-
-                {/* Paso 3: Primera Venta */}
-                <div style={{
-                  background: (purchases || []).some(p => p.storeId === currentStoreObj?.id) ? '#F0FDF4' : '#FAF8F5',
-                  border: `1.5px solid ${(purchases || []).some(p => p.storeId === currentStoreObj?.id) ? '#BBF7D0' : '#EAE3D9'}`,
-                  borderRadius: '12px',
-                  padding: '12px 14px',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  justifyContent: 'space-between',
-                  gap: '8px'
-                }}>
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '3px' }}>
-                      <span style={{ fontSize: '0.68rem', fontWeight: 800, color: (purchases || []).some(p => p.storeId === currentStoreObj?.id) ? '#166534' : 'var(--text-muted)' }}>
-                        PASO 3
-                      </span>
-                      {(purchases || []).some(p => p.storeId === currentStoreObj?.id) ? (
-                        <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#166534' }}>
-                          ✓ Listo
-                        </span>
-                      ) : (
-                        <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#D97706' }}>
-                          Pendiente
-                        </span>
-                      )}
-                    </div>
-                    <div style={{ fontSize: '0.82rem', fontWeight: 800, color: 'var(--text-main)', lineHeight: 1.25 }}>
-                      Emite tu Primer Sello
-                    </div>
-                    <div style={{ fontSize: '0.70rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-                      Haz una prueba cobrando o registrando a un cliente en caja.
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('REGISTER_SALE')}
-                    style={{
-                      width: '100%',
-                      padding: '6px 10px',
-                      fontSize: '0.72rem',
-                      fontWeight: 800,
-                      borderRadius: '8px',
-                      border: 'none',
-                      background: (purchases || []).some(p => p.storeId === currentStoreObj?.id) ? '#DCFCE7' : '#70092B',
-                      color: (purchases || []).some(p => p.storeId === currentStoreObj?.id) ? '#166534' : '#FFFFFF',
-                      cursor: 'pointer'
-                    }}
-                  >
-                    {(purchases || []).some(p => p.storeId === currentStoreObj?.id) ? 'Ir a Caja POS' : '⚡ Probar Venta en Caja'}
-                  </button>
-                </div>
-
-              </div>
-            </div>
-          )}
-
-          {/* Banner Amigable de Membresía Requerida (Modo No Invasivo) */}
-          {isSubscriptionBlocked && activeTab !== 'MEMBERSHIP' && (
-            <div style={{
-              background: 'linear-gradient(135deg, #FFFBEB 0%, #FEF3C7 100%)',
-              border: '1.5px solid #FCD34D',
-              borderRadius: '16px',
-              padding: '16px 20px',
-              marginBottom: '20px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '14px',
-              flexWrap: 'wrap',
-              boxShadow: '0 4px 14px rgba(217, 119, 6, 0.08)'
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: '240px', flex: 1 }}>
-                <div style={{
-                  width: '42px',
-                  height: '42px',
-                  borderRadius: '12px',
-                  background: 'linear-gradient(135deg, #D97706 0%, #B45309 100%)',
-                  color: '#FFFFFF',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  flexShrink: 0,
-                  boxShadow: '0 3px 8px rgba(180, 83, 9, 0.25)'
-                }}>
-                  <CreditCard size={22} />
-                </div>
-                <div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '2px', flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: '0.88rem', fontWeight: 900, color: '#92400E' }}>
-                      Modo Demostración & Visualización
-                    </span>
-                    <span style={{
-                      fontSize: '0.68rem',
-                      fontWeight: 800,
-                      background: '#FEE2E2',
-                      color: '#991B1B',
-                      padding: '2px 8px',
-                      borderRadius: '999px',
-                      textTransform: 'uppercase'
-                    }}>
-                      Membresía Requerida
-                    </span>
-                  </div>
-                  <p style={{ fontSize: '0.80rem', color: '#B45309', margin: 0, lineHeight: 1.4 }}>
-                    Puedes explorar todas las secciones del panel. Para disfrutar de todas las funciones operativas de <strong>fidely PRO</strong> (emitir sellos, canjear premios de clientes y facturar en caja), adquiere tu membresía de <strong>$5 USD/mes</strong> a tasa oficial BCV.
-                  </p>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setActiveTab('MEMBERSHIP')}
-                style={{
-                  padding: '10px 18px',
-                  borderRadius: '12px',
-                  background: 'linear-gradient(135deg, #70092B 0%, #B85D43 100%)',
-                  color: '#FFFFFF',
-                  border: 'none',
-                  fontWeight: 900,
-                  fontSize: '0.82rem',
-                  cursor: 'pointer',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '8px',
-                  boxShadow: '0 4px 12px rgba(112, 9, 43, 0.28)',
-                  whiteSpace: 'nowrap'
-                }}
-              >
-                <CreditCard size={16} />
-                <span>Activar Membresía</span>
-                <span>➔</span>
-              </button>
-            </div>
-          )}
-
-          {/* Banner de Advertencia Obligatoria: Completar Datos Básicos y Logo del Comercio */}
-          {(!currentStoreObj?.phone?.trim() || !currentStoreObj?.logo?.trim()) && (
-            <div style={{
-              background: 'linear-gradient(135deg, #FFF1F2 0%, #FFE4E6 100%)',
-              border: '2px solid #E11D48',
-              borderRadius: 'var(--radius-md)',
-              padding: '12px 18px',
-              marginBottom: '18px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: '12px',
-              boxShadow: '0 4px 14px rgba(225, 29, 72, 0.15)',
-              position: 'relative',
-              zIndex: 10
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                <div style={{
-                  width: '38px',
-                  height: '38px',
-                  borderRadius: '50%',
-                  background: '#E11D48',
-                  color: '#FFFFFF',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  fontWeight: 900,
-                  fontSize: '1.1rem',
-                  flexShrink: 0
-                }}>
-                  ⚠️
-                </div>
-                <div>
-                  <div style={{ fontWeight: 800, fontSize: '0.94rem', color: '#9F1239' }}>
-                    Datos Obligatorios del Comercio Pendientes
-                  </div>
-                  <div style={{ fontSize: '0.80rem', color: '#881337', marginTop: '2px' }}>
-                    {!currentStoreObj?.phone?.trim() && !currentStoreObj?.logo?.trim()
-                      ? 'Es obligatorio registrar el Teléfono de Contacto y subir el Logo Oficial de tu comercio para operar.'
-                      : !currentStoreObj?.phone?.trim()
-                        ? 'Es obligatorio registrar el Teléfono de Contacto de tu comercio.'
-                        : 'Es obligatorio subir el Logo Oficial de tu comercio.'}
-                  </div>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowStoreProfileModal(true)}
-                className="btn"
-                style={{
-                  background: '#E11D48',
-                  color: '#FFFFFF',
-                  border: 'none',
-                  padding: '9px 18px',
-                  borderRadius: '10px',
-                  fontSize: '0.82rem',
-                  fontWeight: 800,
-                  cursor: 'pointer',
-                  boxShadow: '0 2px 8px rgba(225, 29, 72, 0.3)'
-                }}
-              >
-                Completar Perfil y Logo Ahora →
-              </button>
-            </div>
-          )}
-
-          {/* Real-time Alert Banner for Pending Counter QR Requests (Siempre arriba en posición prioritaria) */}
-          {pendingRedemptionsForStore.length > 0 && (
-            <div style={{
-              background: 'linear-gradient(135deg, #FFFBEB 0%, #FEF3C7 100%)',
-              border: '2px solid #F59E0B',
-              borderRadius: 'var(--radius-md)',
-              padding: '14px 18px',
-              marginBottom: '20px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '12px',
-              boxShadow: '0 6px 20px rgba(245, 158, 11, 0.22)',
-              position: 'relative',
-              zIndex: 10
-            }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                   <div style={{
-                    width: '38px',
-                    height: '38px',
-                    borderRadius: '50%',
-                    background: '#F59E0B',
-                    color: '#FFFFFF',
+                    width: '32px',
+                    height: '32px',
+                    borderRadius: '10px',
+                    background: '#FFFFFF',
+                    padding: '4px',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
-                    fontWeight: 800,
                     flexShrink: 0,
-                    boxShadow: '0 2px 8px rgba(245, 158, 11, 0.35)'
+                    boxShadow: '0 2px 8px rgba(0,0,0,0.2)'
                   }}>
-                    <Bell size={20} />
+                    <img src="/fidely.png" alt="fidely" style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
                   </div>
                   <div>
-                    <div style={{ fontWeight: 800, fontSize: '1rem', color: '#92400E' }}>
-                      🔔 ¡{pendingRedemptionsForStore.length} Solicitud(es) de Sello / Canje Recibida(s) en Mostrador!
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                      <span style={{ fontFamily: 'var(--font-heading)', fontSize: '1.15rem', fontWeight: 800, letterSpacing: '-0.02em', color: '#FFFFFF' }}>
+                        fidely
+                      </span>
+                      <span style={{
+                        fontSize: '0.58rem',
+                        fontWeight: 800,
+                        background: '#F5B700',
+                        color: '#3B0416',
+                        padding: '1px 6px',
+                        borderRadius: '999px',
+                        letterSpacing: '0.04em'
+                      }}>
+                        POS
+                      </span>
                     </div>
-                    <div style={{ fontSize: '0.78rem', color: '#B45309' }}>
-                      El cliente escaneó el QR en mostrador de {selectedStore.name}. Puedes aprobar su solicitud al instante:
+                    <div style={{ fontSize: '0.64rem', color: 'rgba(254, 243, 199, 0.78)', fontWeight: 600 }}>
+                      Terminal de Punto de Venta
                     </div>
                   </div>
                 </div>
 
+                {/* Botón para cerrar sidebar en móvil */}
                 <button
                   type="button"
-                  onClick={() => setActiveTab('PENDING_REQUESTS')}
-                  className="btn btn-outline"
-                  style={{ padding: '6px 14px', fontSize: '0.8rem', background: '#FFFFFF', fontWeight: 700 }}
+                  className="pos-sidebar-close-btn"
+                  onClick={() => setIsSidebarOpen(false)}
+                  aria-label="Cerrar Menú"
                 >
-                  Ver todas ({pendingRedemptionsForStore.length})
+                  <X size={16} />
                 </button>
               </div>
+            </div>
 
-              {/* Quick 1-click Approval Box for the first pending request */}
-              {(() => {
-                const req = pendingRedemptionsForStore[0];
-                const reqClient = clients.find(c => 
-                  c.id === req.clientId || 
-                  (c.cedula && req.clientDocId && String(c.cedula).trim() === String(req.clientDocId).trim())
-                );
-                const clientCard = (reqClient?.loyaltyCards || []).find(c => isMatchStore(c.storeId, safeStore.id, c.storeName, safeStore.name));
-                const currentStamps = clientCard ? Number(clientCard.currentStamps || 0) : Number(req.currentStamps || 0);
-                const targetStamps = clientCard ? Number(clientCard.stampsTarget || safeStore.stampsTarget || 6) : Number(req.stampsTarget || safeStore.stampsTarget || 6);
-                const isRewardClaim = req.type === 'STAMP_REWARD_CLAIM';
-                const isStamp = req.type === 'STAMP_REQUEST' || (!req.pointsCost && !isRewardClaim);
+            {/* Active Store Chip (Compacto estilo Avícola-Coste) */}
+            <div className="pos-sidebar-store-card">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '9px' }}>
+                <StoreLogoBadge store={currentStoreObj} size={34} showCategoryBadge={false} />
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontWeight: 800, fontSize: '0.84rem', color: '#FFFFFF', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', lineHeight: 1.2 }}>
+                    {currentStoreObj.name}
+                  </div>
+                  <div style={{ fontSize: '0.66rem', color: 'rgba(255, 255, 255, 0.72)', fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {currentStoreObj.city || 'Caracas'} • {currentStoreObj.category || 'Comercio'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowStoreProfileModal(true);
+                    setIsSidebarOpen(false);
+                  }}
+                  style={{
+                    background: 'rgba(255,255,255,0.12)',
+                    border: '1px solid rgba(255,255,255,0.18)',
+                    color: '#FDE68A',
+                    borderRadius: '9999px',
+                    padding: '3px 9px',
+                    fontSize: '0.64rem',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    flexShrink: 0
+                  }}
+                  title="Editar perfil, logo y tarjeta de sellos"
+                >
+                  Editar
+                </button>
+              </div>
+            </div>
 
+            {/* Navigation Items (1 línea limpia estilo Avícola-Coste) */}
+            <nav className="pos-sidebar-nav">
+              <div style={{ fontSize: '0.62rem', fontWeight: 700, color: 'rgba(255, 255, 255, 0.48)', textTransform: 'uppercase', letterSpacing: '0.06em', padding: '4px 10px 4px' }}>
+                Menú
+              </div>
+              {navModules.map(mod => {
+                const Icon = mod.icon;
+                const isActive = activeTab === mod.id;
                 return (
-                  <div style={{
-                    background: isRewardClaim ? '#F0FDF4' : '#FFFFFF',
-                    borderRadius: '14px',
-                    border: isRewardClaim ? '2px solid #22C55E' : '1.5px solid #FCD34D',
-                    padding: '12px 16px',
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    flexWrap: 'wrap',
-                    gap: '12px'
-                  }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                      <div style={{
-                        width: '42px',
-                        height: '42px',
-                        borderRadius: '50%',
-                        background: isRewardClaim ? '#16A34A' : 'var(--c-primary)',
-                        color: '#FFF',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        fontWeight: 800,
-                        fontSize: '1.15rem'
-                      }}>
-                        {isRewardClaim ? '🎁' : (req.clientName?.slice(0, 2).toUpperCase() || 'CL')}
-                      </div>
-                      <div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <strong style={{ fontSize: '1rem', color: 'var(--text-main)' }}>{req.clientName}</strong>
-                          <span className="badge badge-accent" style={{ fontSize: '0.72rem' }}>Doc: {req.clientDocId}</span>
-                          {isRewardClaim && (
-                            <span style={{ fontSize: '0.72rem', background: '#DCFCE7', color: '#166534', fontWeight: 800, padding: '2px 8px', borderRadius: '10px' }}>
-                              CANJE DE PREMIO
-                            </span>
-                          )}
-                        </div>
-                        {isRewardClaim ? (
-                          <div style={{ fontSize: '0.88rem', color: '#15803D', fontWeight: 800, marginTop: '2px' }}>
-                            🎁 Premio a entregar: <strong>{req.rewardTitle}</strong> • <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>Requiere {req.stampsCost || targetStamps} sellos (Tiene {currentStamps})</span>
-                          </div>
-                        ) : isStamp ? (
-                          <div style={{ fontSize: '0.86rem', color: '#15803D', fontWeight: 800, marginTop: '2px' }}>
-                            📍 Solicitud: +1 Sello Digital • <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>Tiene {currentStamps} de {targetStamps} sellos</span>
-                          </div>
-                        ) : (
-                          <div style={{ fontSize: '0.86rem', color: 'var(--c-primary)', fontWeight: 800, marginTop: '2px' }}>
-                            🎁 Canje: {req.rewardTitle}
-                          </div>
-                        )}
-                      </div>
+                  <button
+                    key={mod.id}
+                    type="button"
+                    className={`pos-nav-btn ${isActive ? 'is-active' : ''} ${mod.desktopOnly ? 'hide-on-mobile' : ''}`}
+                    onClick={() => {
+                      if (mod.id === 'MOBILE_POS') {
+                        setIsMobilePosMode(true);
+                        try { localStorage.setItem('fidely_pos_mobile_mode', 'true'); } catch (e) { }
+                        setIsSidebarOpen(false);
+                        return;
+                      }
+                      setActiveTab(mod.id);
+                      setIsSidebarOpen(false);
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '11px', flex: 1, minWidth: 0 }}>
+                      <Icon
+                        size={17}
+                        strokeWidth={isActive ? 2.3 : 1.8}
+                        color={isActive ? '#3B0416' : 'rgba(255, 255, 255, 0.78)'}
+                        style={{ flexShrink: 0 }}
+                      />
+                      <span className="pos-nav-title">{mod.label}</span>
                     </div>
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (isRewardClaim) {
-                            handleRejectStampRewardClaim(req);
-                          } else if (isStamp) {
-                            handleRejectStampRequest(req);
-                          } else {
-                            setSelectedPendingRedemption(req);
-                            setShowRejectForm(true);
-                          }
-                        }}
-                        className="btn btn-outline"
-                        style={{ padding: '8px 14px', fontSize: '0.78rem', color: 'var(--c-rose)', borderColor: '#FECDD3' }}
-                      >
-                        Rechazar
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (isRewardClaim) {
-                            handleApproveStampRewardClaim(req);
-                          } else if (isStamp) {
-                            handleApproveStampRequest(req);
-                          } else {
-                            handleApprovePendingRedemption(req);
-                          }
-                        }}
-                        className="btn btn-accent"
+                    {Boolean(mod.badge) && (
+                      <span
+                        className="pos-nav-badge"
                         style={{
-                          padding: '10px 20px',
-                          fontSize: '0.9rem',
+                          background: isActive ? '#3B0416' : 'rgba(245, 183, 0, 0.22)',
+                          color: isActive ? '#F5B700' : '#FDE68A',
+                          fontSize: '0.64rem',
                           fontWeight: 800,
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '6px',
-                          background: isRewardClaim ? '#16A34A' : undefined,
-                          borderColor: isRewardClaim ? '#15803D' : undefined,
-                          boxShadow: '0 2px 8px rgba(0,0,0,0.1)'
+                          padding: '2px 7px',
+                          borderRadius: '9999px'
                         }}
                       >
-                        <CheckCircle2 size={18} />
-                        <span>{isRewardClaim ? '🎁 Entregar Premio' : isStamp ? '✓ Aprobar Sello (+1)' : '✓ Aprobar Canje'}</span>
-                      </button>
+                        {mod.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+
+            {/* Sidebar Footer: Pay-per-redemption status, BCV Rate & Cashier Shift */}
+            <div className="pos-sidebar-footer">
+              {(() => {
+                const sub = getStoreSubscriptionDetails(currentStoreObj, config, dolarRateInfo);
+                const isBlocked = Boolean(sub.isBlocked);
+                const owed = Number(sub.commissionOwedUsd || 0);
+                const ratePct = Number(sub.commissionPercent ?? 4);
+
+                return (
+                  <div
+                    onClick={() => setActiveTab('MEMBERSHIP')}
+                    style={{
+                      background: isBlocked ? 'rgba(239, 68, 68, 0.18)' : 'rgba(255, 255, 255, 0.10)',
+                      border: `1px solid ${isBlocked ? 'rgba(252, 165, 165, 0.5)' : 'rgba(255, 255, 255, 0.16)'}`,
+                      borderRadius: '12px',
+                      padding: '7px 10px',
+                      marginBottom: '6px',
+                      cursor: 'pointer'
+                    }}
+                    title="Ver estado de cuenta y liquidaciones por canje"
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <span style={{
+                        fontSize: '0.60rem',
+                        fontWeight: 800,
+                        textTransform: 'uppercase',
+                        letterSpacing: '0.04em',
+                        color: isBlocked ? '#FECACA' : '#FDE68A'
+                      }}>
+                        {isBlocked ? 'Corte Requerido' : 'Sin Mensualidad'}
+                      </span>
+                      <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#FFFFFF' }}>
+                        {ratePct}% / canje
+                      </span>
+                    </div>
+                    <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#FFFFFF', marginTop: '2px' }}>
+                      {owed > 0 ? `Saldo acumulado: $${owed.toFixed(2)}` : 'Al día • $0 por pagar'}
                     </div>
                   </div>
                 );
               })()}
-            </div>
-          )}
 
-          {/* MODULE 0: ESTUDIO EXCLUSIVO DE TARJETA DIGITAL DE FIDELIDAD (Separado de Facturación) */}
-          {activeTab === 'CARD_SETUP' && (
-            <div className="pos-card-setup-container" style={{ display: 'flex', flexDirection: 'column', gap: '24px', maxWidth: '1100px', margin: '0 auto', width: '100%' }}>
-              
-              {/* 1. Header Hero con Banner de Bienvenida y Acciones */}
-              <div className="glass-panel pos-card-setup-hero" style={{
-                background: 'linear-gradient(135deg, #FFFDF9 0%, #FAF3EB 100%)',
-                border: '2px solid #EDE2D5',
-                borderRadius: '24px',
-                padding: '28px 32px',
-                boxShadow: '0 12px 32px -8px rgba(156, 56, 42, 0.09)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                flexWrap: 'wrap',
-                gap: '20px'
-              }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '18px', maxWidth: '680px' }}>
-                  <div style={{
-                    width: '64px',
-                    height: '64px',
-                    borderRadius: '20px',
-                    background: 'linear-gradient(135deg, #DE8B76 0%, #9C382A 100%)',
-                    color: '#FFFFFF',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    boxShadow: '0 8px 20px rgba(156, 56, 42, 0.28)',
-                    flexShrink: 0
-                  }}>
-                    <Palette size={32} />
-                  </div>
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
-                      <span style={{
-                        fontSize: '0.72rem',
-                        fontWeight: 800,
-                        textTransform: 'uppercase',
-                        letterSpacing: '0.05em',
-                        background: 'var(--c-primary, #70092B)',
-                        color: '#FFFFFF',
-                        padding: '3px 10px',
-                        borderRadius: '999px'
-                      }}>
-                        🎨 Estudio de Fidelización
-                      </span>
-                      <span style={{ fontSize: '0.8rem', color: '#64748B', fontWeight: 700 }}>
-                        {currentStoreObj.name}
-                      </span>
-                    </div>
-                    <h2 style={{ fontSize: '1.45rem', fontWeight: 900, color: '#1E293B', margin: '0 0 6px 0', lineHeight: 1.25 }}>
-                      Diseño & Configuración de tu Tarjeta de Fidelidad
-                    </h2>
-                    <p style={{ fontSize: '0.88rem', color: '#64748B', margin: 0, lineHeight: 1.5 }}>
-                      Esta es la tarjeta digital que tus clientes guardarán en sus teléfonos para acumular sellos y ganar recompensas. Personaliza los colores de tu marca, el ícono del sello, la meta requerida y el premio a otorgar.
-                    </p>
-                  </div>
-                </div>
-
-                {/* Botones de Acción Primarios */}
-                <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    onClick={() => setShowStoreOnboarding(true)}
-                    className="btn btn-secondary"
-                    style={{
-                      padding: '12px 20px',
-                      borderRadius: '14px',
-                      fontWeight: 800,
-                      fontSize: '0.9rem',
-                      border: '1.5px solid #CBD5E1',
-                      background: '#FFFFFF',
-                      color: '#334155',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '8px',
-                      boxShadow: '0 2px 8px rgba(0,0,0,0.04)',
-                      cursor: 'pointer'
-                    }}
-                    title="Ver o repetir el tour guiado interactivo"
-                  >
-                    <Sparkles size={18} color="var(--c-primary, #70092B)" />
-                    <span>🚀 Iniciar Tour Guiado</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setShowStoreProfileModal(true)}
-                    className="btn"
-                    style={{
-                      padding: '12px 24px',
-                      borderRadius: '14px',
-                      fontWeight: 900,
-                      fontSize: '0.92rem',
-                      background: 'linear-gradient(135deg, #9C382A 0%, #C2410C 100%)',
-                      color: '#FFFFFF',
-                      border: 'none',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '10px',
-                      boxShadow: '0 6px 20px rgba(156, 56, 42, 0.3)',
-                      cursor: 'pointer'
-                    }}
-                    title="Abrir el panel para personalizar colores, sellos y premio"
-                  >
-                    <Palette size={20} />
-                    <span>🎨 Configurar mi Tarjeta</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* 2. Grid Principal: Mockup Realista de la Tarjeta + Métricas y Resumen */}
-              <div className="pos-card-setup-grid">
-                
-                {/* Columna Izquierda: Vista Previa Realista de la Tarjeta Digital */}
-                <div className="glass-panel pos-card-setup-preview" style={{ padding: '24px', background: '#FFFFFF', borderRadius: '24px', minWidth: 0 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '16px' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      <Eye size={18} color="var(--c-primary)" />
-                      <span style={{ fontSize: '0.88rem', fontWeight: 800, color: '#1E293B' }}>
-                        Vista Previa en Vivo (Cliente)
-                      </span>
-                    </div>
-                    <span style={{ fontSize: '0.72rem', background: '#DCFCE7', color: '#15803D', fontWeight: 800, padding: '3px 10px', borderRadius: '999px' }}>
-                      ● Formato Móvil
+              {/* Exchange Rate Card (Compact single-line) */}
+              <div className="pos-rate-box" style={{ padding: '4px 8px', marginBottom: '4px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ fontSize: '0.62rem', color: 'rgba(255, 255, 255, 0.78)', fontWeight: 700 }}>
+                    Tasa Oficial BCV:
+                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                    <span style={{ fontSize: '0.74rem', fontWeight: 800, color: '#FFFFFF' }}>
+                      {config.vesExchangeRate ? `${config.vesExchangeRate} VES` : 'Calculando...'}
                     </span>
+                    {onRefreshDolarRate && (
+                      <button
+                        type="button"
+                        onClick={onRefreshDolarRate}
+                        disabled={isFetchingRate}
+                        className="pos-rate-refresh-btn"
+                        style={{ padding: '2px', cursor: 'pointer', color: '#F5B700' }}
+                        title="Actualizar tasa BCV"
+                      >
+                        <RefreshCw size={11} className={isFetchingRate ? 'spin-animation' : ''} />
+                      </button>
+                    )}
                   </div>
+                </div>
+              </div>
 
-                  {/* Mockup de la Tarjeta */}
-                  <div style={{
-                    background: (currentStoreObj.cardGradient && isCardConfigured)
-                      ? currentStoreObj.cardGradient
-                      : (currentStoreObj.cardColor && isCardConfigured
-                          ? `linear-gradient(135deg, ${currentStoreObj.cardColor} 0%, #090D16 100%)`
-                          : 'linear-gradient(140deg, #18181B 0%, #0B0F19 45%, #171226 100%)'),
-                    color: '#FFFFFF',
-                    borderRadius: '24px',
-                    padding: '26px 22px',
-                    boxShadow: '0 20px 48px -12px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(245, 158, 11, 0.22)',
-                    position: 'relative',
-                    overflow: 'hidden',
-                    border: '1.5px solid rgba(245, 158, 11, 0.35)'
-                  }}>
-                    {/* Brillo decorativo superior derecho con reflejo dorado y halo */}
-                    <div style={{
-                      position: 'absolute',
-                      top: '-60px',
-                      right: '-60px',
-                      width: '200px',
-                      height: '200px',
-                      borderRadius: '50%',
-                      background: 'radial-gradient(circle, rgba(245, 158, 11, 0.22) 0%, rgba(255, 255, 255, 0.06) 40%, transparent 70%)',
-                      pointerEvents: 'none'
-                    }} />
-
-                    {/* Línea reflectiva holográfica diagonal */}
-                    <div style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      right: 0,
-                      height: '1px',
-                      background: 'linear-gradient(90deg, transparent 0%, rgba(254, 240, 138, 0.5) 35%, rgba(255, 255, 255, 0.8) 50%, rgba(254, 240, 138, 0.5) 65%, transparent 100%)',
-                      pointerEvents: 'none'
-                    }} />
-
-                    {/* Header de la Tarjeta: Logo, Comercio y Chip VIP */}
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '20px', position: 'relative', zIndex: 1 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                        <div style={{
-                          width: '48px',
-                          height: '48px',
-                          borderRadius: '14px',
-                          background: '#FFFFFF',
-                          border: '2px solid rgba(245, 158, 11, 0.55)',
-                          boxShadow: '0 4px 16px rgba(0,0,0,0.4)',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          overflow: 'hidden',
-                          flexShrink: 0
-                        }}>
-                          {currentStoreObj.logo ? (
-                            <img src={currentStoreObj.logo} alt={currentStoreObj.name} style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
-                          ) : (
-                            <StoreLogoBadge store={currentStoreObj} size={38} />
-                          )}
-                        </div>
-                        <div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                            <h4 style={{ margin: 0, fontSize: '1.08rem', fontWeight: 900, color: '#FFFFFF', letterSpacing: '-0.02em', lineHeight: 1.2 }}>
-                              {currentStoreObj.name}
-                            </h4>
-                          </div>
-                          <span style={{ fontSize: '0.72rem', color: '#FDE68A', fontWeight: 700, letterSpacing: '0.02em' }}>
-                            {currentStoreObj.category || 'Comercio Asociado'}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '5px',
-                        background: 'linear-gradient(135deg, rgba(245, 158, 11, 0.25) 0%, rgba(217, 119, 6, 0.12) 100%)',
-                        border: '1px solid rgba(245, 158, 11, 0.45)',
-                        backdropFilter: 'blur(8px)',
-                        padding: '4px 10px',
-                        borderRadius: '999px',
-                        boxShadow: '0 2px 8px rgba(0,0,0,0.2)'
-                      }}>
-                        <Crown size={11} color="#FDE047" />
-                        <span style={{
-                          fontSize: '0.62rem',
-                          fontWeight: 900,
-                          color: '#FDE047',
-                          letterSpacing: '0.08em',
-                          textTransform: 'uppercase'
-                        }}>
-                          VIP PASS
-                        </span>
-                      </div>
+              {/* Cashier Info Card & Logout */}
+              <div className="pos-cashier-card" style={{ padding: '6px 8px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                  <div className="pos-cashier-avatar" style={{ width: '28px', height: '28px', fontSize: '0.70rem', flexShrink: 0, background: '#F5B700', color: '#3B0416' }}>
+                    {cashierInitials}
+                  </div>
+                  <div style={{ overflow: 'hidden', minWidth: 0 }}>
+                    <div style={{ fontWeight: 800, fontSize: '0.74rem', color: '#FFFFFF', whiteSpace: 'nowrap', textOverflow: 'ellipsis', overflow: 'hidden', lineHeight: 1.2 }}>
+                      {cashierDisplayName}
                     </div>
-
-                    {/* Rejilla de Sellos Digitales en Panel Dark Glass */}
-                    <div style={{
-                      background: 'rgba(0, 0, 0, 0.48)',
-                      backdropFilter: 'blur(12px)',
-                      border: '1px solid rgba(255, 255, 255, 0.09)',
-                      borderRadius: '18px',
-                      padding: '16px 14px',
-                      marginBottom: '16px',
-                      position: 'relative',
-                      zIndex: 1,
-                      boxShadow: 'inset 0 1px 1px rgba(255, 255, 255, 0.08)'
-                    }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
-                        <span style={{ fontSize: '0.68rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.08em', color: '#94A3B8' }}>
-                          Cartilla de Sellos Digitales
-                        </span>
-                        <div style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '5px',
-                          background: 'rgba(245, 158, 11, 0.15)',
-                          border: '1px solid rgba(245, 158, 11, 0.3)',
-                          padding: '2px 8px',
-                          borderRadius: '6px'
-                        }}>
-                          <span style={{ fontSize: '0.70rem', fontWeight: 800, color: '#FCD34D' }}>
-                            Meta: {currentStoreObj.stampsTarget || 6} sellos
-                          </span>
-                        </div>
-                      </div>
-
-                      <div style={{
-                        display: 'grid',
-                        gridTemplateColumns: `repeat(${Math.min(currentStoreObj.stampsTarget || 6, 5)}, 1fr)`,
-                        gap: '12px'
-                      }}>
-                        {Array.from({ length: currentStoreObj.stampsTarget || 6 }).map((_, idx) => {
-                          const isSampleStamped = idx < 2; // Demostración de sellos ya completados
-                          const isGoalSlot = idx === (currentStoreObj.stampsTarget || 6) - 1;
-                          return (
-                            <div
-                              key={idx}
-                              style={{
-                                aspectRatio: '1/1',
-                                borderRadius: '50%',
-                                background: isSampleStamped
-                                  ? 'linear-gradient(135deg, #F59E0B 0%, #D97706 50%, #92400E 100%)'
-                                  : isGoalSlot
-                                    ? 'linear-gradient(135deg, rgba(245, 158, 11, 0.22) 0%, rgba(217, 119, 6, 0.10) 100%)'
-                                    : 'rgba(255, 255, 255, 0.04)',
-                                border: isSampleStamped
-                                  ? '2px solid #FEF08A'
-                                  : isGoalSlot
-                                    ? '2px dashed #F59E0B'
-                                    : '1.5px dashed rgba(255, 255, 255, 0.20)',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                boxShadow: isSampleStamped
-                                  ? '0 0 16px rgba(245, 158, 11, 0.55), inset 0 1px 2px rgba(255, 255, 255, 0.5)'
-                                  : isGoalSlot
-                                    ? '0 0 14px rgba(245, 158, 11, 0.25)'
-                                    : 'none',
-                                color: isSampleStamped ? '#FFFFFF' : 'inherit',
-                                transition: 'all 0.2s cubic-bezier(0.4, 0, 0.2, 1)',
-                                position: 'relative'
-                              }}
-                              title={isGoalSlot ? '¡Casilla de Premio Final!' : `Sello #${idx + 1}`}
-                            >
-                              {isSampleStamped ? (
-                                renderStampIconHelper(currentStoreObj.stampIcon || currentStoreObj.category, 20, '#FFFFFF')
-                              ) : isGoalSlot ? (
-                                <span style={{ fontSize: '1.25rem', filter: 'drop-shadow(0 2px 6px rgba(245, 158, 11, 0.4))' }}>🎁</span>
-                              ) : (
-                                <span style={{ fontSize: '0.78rem', color: '#64748B', fontWeight: 800 }}>{idx + 1}</span>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    {/* Banner de Premio y Regla */}
-                    <div style={{
-                      background: 'linear-gradient(135deg, rgba(245, 158, 11, 0.14) 0%, rgba(0, 0, 0, 0.55) 100%)',
-                      border: '1px solid rgba(245, 158, 11, 0.32)',
-                      borderRadius: '14px',
-                      padding: '12px 14px',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '12px',
-                      position: 'relative',
-                      zIndex: 1
-                    }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                        <div style={{
-                          width: '32px',
-                          height: '32px',
-                          borderRadius: '9px',
-                          background: 'rgba(245, 158, 11, 0.2)',
-                          border: '1px solid rgba(245, 158, 11, 0.4)',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          flexShrink: 0
-                        }}>
-                          <Gift size={17} color="#FDE047" />
-                        </div>
-                        <div>
-                          <div style={{ fontSize: '0.66rem', fontWeight: 800, color: '#FDE047', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                            Premio al completar
-                          </div>
-                          <div style={{ fontSize: '0.86rem', fontWeight: 800, color: '#FFFFFF', lineHeight: 1.25 }}>
-                            {currentStoreObj.rewardTitle || '1 Producto o Servicio de Cortesía'}
-                          </div>
-                        </div>
-                      </div>
-                      <div style={{ textAlign: 'right', flexShrink: 0 }}>
-                        <div style={{ fontSize: '0.62rem', color: '#94A3B8', textTransform: 'uppercase', fontWeight: 700, letterSpacing: '0.04em' }}>Por cada</div>
-                        <div style={{ fontSize: '0.88rem', fontWeight: 900, color: '#F8FAFC' }}>
-                          ${storeMinPurchase} USD
-                        </div>
-                      </div>
+                    <div style={{ fontSize: '0.62rem', color: '#FDE68A', fontWeight: 700 }}>
+                      Cajero en Turno
                     </div>
                   </div>
+                </div>
 
+                {onLogout && (
                   <button
                     type="button"
-                    onClick={() => setShowStoreProfileModal(true)}
-                    className="btn"
-                    style={{
-                      marginTop: '16px',
-                      width: '100%',
-                      padding: '11px',
-                      borderRadius: '12px',
-                      background: 'var(--c-secondary-soft, #F7EFE8)',
-                      color: 'var(--c-primary, #70092B)',
-                      border: '1.5px solid #EDE2D5',
-                      fontWeight: 800,
-                      fontSize: '0.86rem',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: '8px',
-                      cursor: 'pointer'
-                    }}
+                    onClick={onLogout}
+                    className="pos-logout-btn"
+                    style={{ width: '28px', height: '28px', flexShrink: 0 }}
+                    title="Cerrar turno / Salir del terminal"
                   >
-                    <Palette size={16} />
-                    <span>Personalizar colores, sellos y premio</span>
+                    <LogOut size={14} />
                   </button>
-                </div>
-
-                {/* Columna Derecha: Tarjetas de Configuración y Transición a Facturación */}
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', minWidth: 0 }}>
-                  
-                  {/* Grid de 4 Pilares de la Tarjeta */}
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 200px), 1fr))', gap: '14px' }}>
-                    
-                    {/* Pilar 1: Identidad Visual */}
-                    <div className="glass-panel" style={{ padding: '18px', background: '#FFFFFF', borderRadius: '18px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '10px' }}>
-                        <div style={{ width: '36px', height: '36px', borderRadius: '10px', background: '#F7EFE8', color: '#9C382A', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                          <Palette size={18} />
-                        </div>
-                        <h4 style={{ margin: 0, fontSize: '0.92rem', fontWeight: 800, color: '#1E293B' }}>
-                          1. Identidad de Marca
-                        </h4>
-                      </div>
-                      <p style={{ fontSize: '0.78rem', color: '#64748B', margin: '0 0 10px 0', lineHeight: 1.4 }}>
-                        Colores corporativos y logo que verá el cliente al abrir la tarjeta en su smartphone.
-                      </p>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        <span style={{
-                          width: '20px',
-                          height: '20px',
-                          borderRadius: '50%',
-                          background: isCardConfigured ? (currentStoreObj.cardColor || '#18181B') : '#18181B',
-                          border: '2px solid rgba(245, 158, 11, 0.45)',
-                          boxShadow: '0 2px 6px rgba(0,0,0,0.25)'
-                        }} />
-                        <span style={{ fontSize: '0.76rem', fontWeight: 800, color: '#334155' }}>
-                          {isCardConfigured ? 'Color personalizado' : 'Dark Obsidian VIP (Por defecto)'}
-                        </span>
-                      </div>
-                    </div>
-
-                    {/* Pilar 2: Meta de Sellos */}
-                    <div className="glass-panel" style={{ padding: '18px', background: '#FFFFFF', borderRadius: '18px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '10px' }}>
-                        <div style={{ width: '36px', height: '36px', borderRadius: '10px', background: '#FEF3C7', color: '#B45309', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                          <Award size={18} />
-                        </div>
-                        <h4 style={{ margin: 0, fontSize: '0.92rem', fontWeight: 800, color: '#1E293B' }}>
-                          2. Meta de Sellos
-                        </h4>
-                      </div>
-                      <p style={{ fontSize: '0.78rem', color: '#64748B', margin: '0 0 10px 0', lineHeight: 1.4 }}>
-                        Cantidad de compras requeridas para que el cliente complete su cartilla de fidelidad.
-                      </p>
-                      <div style={{ fontSize: '1.02rem', fontWeight: 900, color: '#B45309' }}>
-                        {currentStoreObj.stampsTarget || 6} sellos ({getStampIconLabel(currentStoreObj.stampIcon)})
-                      </div>
-                    </div>
-
-                    {/* Pilar 3: Premio Oficial */}
-                    <div className="glass-panel" style={{ padding: '18px', background: '#FFFFFF', borderRadius: '18px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '10px' }}>
-                        <div style={{ width: '36px', height: '36px', borderRadius: '10px', background: '#DCFCE7', color: '#15803D', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                          <Gift size={18} />
-                        </div>
-                        <h4 style={{ margin: 0, fontSize: '0.92rem', fontWeight: 800, color: '#1E293B' }}>
-                          3. Premio Oficial
-                        </h4>
-                      </div>
-                      <p style={{ fontSize: '0.78rem', color: '#64748B', margin: '0 0 10px 0', lineHeight: 1.4 }}>
-                        Recompensa real y atractiva que el cliente canjeará sin pagar nada extra en caja.
-                      </p>
-                      <div style={{ fontSize: '0.86rem', fontWeight: 800, color: '#15803D', lineHeight: 1.3 }}>
-                        {currentStoreObj.rewardTitle || '1 Producto o Servicio de Cortesía'}
-                      </div>
-                    </div>
-
-                    {/* Pilar 4: Consumo Mínimo */}
-                    <div className="glass-panel" style={{ padding: '18px', background: '#FFFFFF', borderRadius: '18px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '10px' }}>
-                        <div style={{ width: '36px', height: '36px', borderRadius: '10px', background: '#EFF6FF', color: '#1D4ED8', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                          <DollarSign size={18} />
-                        </div>
-                        <h4 style={{ margin: 0, fontSize: '0.92rem', fontWeight: 800, color: '#1E293B' }}>
-                          4. Consumo Mínimo
-                        </h4>
-                      </div>
-                      <p style={{ fontSize: '0.78rem', color: '#64748B', margin: '0 0 10px 0', lineHeight: 1.4 }}>
-                        Monto mínimo de compra que debe registrar el cliente para recibir un nuevo sello.
-                      </p>
-                      <div style={{ fontSize: '1.05rem', fontWeight: 900, color: '#1D4ED8' }}>
-                        ${storeMinPurchase} USD <span style={{ fontSize: '0.74rem', color: '#64748B', fontWeight: 600 }}>(Tasa BCV)</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Tarjeta de Transición a Facturación */}
-                  <div style={{
-                    background: '#FFFFFF',
-                    border: '2px solid #E2E8F0',
-                    borderRadius: '20px',
-                    padding: '24px',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    flexWrap: 'wrap',
-                    gap: '16px',
-                    boxShadow: '0 4px 14px rgba(0,0,0,0.03)'
-                  }}>
-                    <div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '4px' }}>
-                        <Receipt size={18} color="var(--c-primary)" />
-                        <h4 style={{ margin: 0, fontSize: '1rem', fontWeight: 800, color: '#1E293B' }}>
-                          ¿Listo para cobrar a tus clientes?
-                        </h4>
-                      </div>
-                      <p style={{ fontSize: '0.82rem', color: '#64748B', margin: 0, lineHeight: 1.45 }}>
-                        Pasa al módulo de facturación para buscar clientes, sumar productos al carrito, emitir recibos y estampar sellos automáticamente.
-                      </p>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('REGISTER_SALE')}
-                      className="btn btn-accent"
-                      style={{
-                        padding: '12px 24px',
-                        borderRadius: '12px',
-                        fontWeight: 900,
-                        fontSize: '0.9rem',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '8px',
-                        boxShadow: '0 4px 14px rgba(156, 56, 42, 0.25)',
-                        cursor: 'pointer',
-                        whiteSpace: 'nowrap'
-                      }}
-                    >
-                      <Receipt size={18} />
-                      <span>Ir a Facturación en Caja →</span>
-                    </button>
-                  </div>
-
-                </div>
+                )}
               </div>
-
             </div>
-          )}
+          </aside>
 
-      {/* MODULE 1: SELLAR CLIENTES / TERMINAL DE FIDELIDAD */}
-      {activeTab === 'REGISTER_SALE' && (
-        <div className="pos-checkout-grid">
-          {/* Left Column: Client Identification & Commercial Rules */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
-          
-          {/* Section: Client Identification & Consultation (RN-01) */}
-          <div className="glass-panel" style={{ padding: '20px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <User size={18} color="var(--c-primary)" />
-                <h3 style={{ fontSize: '1rem', fontWeight: 800 }}>1. Consultar / Identificar Cliente (RN-01)</h3>
+          {/* 2. MAIN TERMINAL WORKSPACE */}
+          <div className="pos-main-workspace">
+            {/* Workspace Top Header Bar */}
+            <header className="pos-topbar">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
+                <button
+                  type="button"
+                  className="pos-mobile-menu-trigger"
+                  onClick={() => setIsSidebarOpen(true)}
+                  aria-label="Abrir Menú de Terminal"
+                >
+                  <Menu size={20} />
+                </button>
+
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)', fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {safeStore.name} • {safeStore.city || 'Sede'}
+                  </div>
+                  <h1 className="pos-topbar-title" style={{ fontSize: '1.20rem', fontWeight: 800, color: 'var(--text-main)', margin: 0, lineHeight: 1.2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {navModules.find(m => m.id === activeTab)?.label || 'Terminal POS'}
+                  </h1>
+                </div>
               </div>
-              <div style={{ display: 'flex', gap: '6px' }}>
+
+              {/* Right Fast Action Buttons (Estilo Avícola-Coste: 1 pill primario + círculos blancos) */}
+              <div className="pos-topbar-actions" style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
                 <button
                   type="button"
                   onClick={() => setShowPosCameraScanner(true)}
-                  className="btn btn-secondary"
-                  style={{ padding: '6px 12px', fontSize: '0.78rem', display: 'flex', alignItems: 'center', gap: '5px' }}
-                  title="Escanear tarjeta o QR del cliente"
+                  className="btn btn-primary btn-sm hide-on-mobile"
+                  title="Escanear tarjeta QR del cliente con cámara"
                 >
                   <Camera size={14} />
                   <span>Escanear QR</span>
                 </button>
-              </div>
-            </div>
 
-            {/* Quick search input */}
-            <div style={{ position: 'relative', marginBottom: '10px' }}>
-              <Search size={16} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dim)' }} />
-              <input
-                type="text"
-                className="form-input"
-                placeholder="Escribe Cédula (Ej. 12345678), Teléfono o Nombre..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                style={{ paddingLeft: '36px' }}
-              />
-              {searchQuery && (
-                <button
-                  onClick={() => setSearchQuery('')}
-                  style={{
-                    position: 'absolute',
-                    right: '10px',
-                    top: '50%',
-                    transform: 'translateY(-50%)',
-                    background: 'none',
-                    border: 'none',
-                    color: 'var(--text-muted)',
-                    cursor: 'pointer'
-                  }}
-                >
-                  <X size={15} />
-                </button>
-              )}
-            </div>
-
-            {/* Search results */}
-            {searchQuery.trim() !== '' && filteredClients.length > 0 && (
-              <div style={{
-                background: '#FFFFFF',
-                border: '1.5px solid var(--border-subtle)',
-                borderRadius: 'var(--radius-md)',
-                maxHeight: '220px',
-                overflowY: 'auto',
-                marginBottom: '14px',
-                boxShadow: '0 4px 14px rgba(0,0,0,0.06)'
-              }}>
-                <div style={{ padding: '6px 12px', background: '#F9FAFB', borderBottom: '1px solid var(--border-subtle)', fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-muted)' }}>
-                  CLIENTES REGISTRADOS ENCONTRADOS ({filteredClients.length}):
-                </div>
-                {filteredClients.map(client => {
-                  const pastPurchases = clientPurchasesCountMap[client.id] || 0;
-                  const clientCard = getClientStoreCard(client);
-                  const cardStamps = clientCard ? Number(clientCard.currentStamps || 0) : 0;
-                  const cardTarget = clientCard ? Number(clientCard.stampsTarget || safeStore.stampsTarget || 6) : Number(safeStore.stampsTarget || 6);
-                  return (
-                    <div
-                      key={client.id}
-                      onClick={() => {
-                        setIdentifiedClient(client);
-                        setSearchQuery('');
-                      }}
-                      style={{
-                        padding: '10px 14px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        borderBottom: '1px solid var(--border-subtle)',
-                        cursor: 'pointer',
-                        gap: '10px'
-                      }}
-                      onMouseEnter={(e) => e.currentTarget.style.background = '#F6F3FF'}
-                      onMouseLeave={(e) => e.currentTarget.style.background = '#FFFFFF'}
-                    >
-                      <div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <strong style={{ fontSize: '0.92rem' }}>{client.name}</strong>
-                          {pastPurchases > 0 ? (
-                            <span className="badge badge-accent" style={{ fontSize: '0.68rem', padding: '2px 6px' }}>
-                              ⭐ {pastPurchases} {pastPurchases === 1 ? 'compra previa aquí' : 'compras previas aquí'}
-                            </span>
-                          ) : (
-                            <span className="badge badge-secondary" style={{ fontSize: '0.68rem', padding: '2px 6px' }}>
-                              Registrado en fidely
-                            </span>
-                          )}
-                        </div>
-                        <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-                          Cédula: <strong>{client.docId}</strong> • Tlf: {client.phone}
-                        </div>
-                      </div>
-
-                      <div style={{ textAlign: 'right', flexShrink: 0 }}>
-                        <div style={{ fontWeight: 800, fontSize: '0.86rem', color: 'var(--c-primary)' }}>
-                          ⭐ {cardStamps}/{cardTarget} sellos
-                        </div>
-                        <span className="btn btn-outline" style={{ padding: '3px 8px', fontSize: '0.7rem', marginTop: '2px' }}>
-                          Seleccionar
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {/* When search has no results */}
-            {searchQuery.trim() !== '' && filteredClients.length === 0 && (
-              <div style={{
-                padding: '16px',
-                textAlign: 'center',
-                background: '#FFFDF5',
-                border: '1.5px dashed #FDE68A',
-                borderRadius: 'var(--radius-md)',
-                marginBottom: '14px'
-              }}>
-                <div style={{ fontWeight: 800, fontSize: '0.9rem', color: '#92400E' }}>
-                  No encontramos ningún cliente registrado con "{searchQuery}"
-                </div>
-                <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '4px 0 0 0' }}>
-                  Pídele al cliente que escanee el código QR de tu mostrador con la app FideliClub para afiliarse y recibir su tarjeta al instante.
-                </div>
-              </div>
-            )}
-
-            {/* Quick Toggle: Clientes frecuentes de este local */}
-            {!identifiedClient && searchQuery.trim() === '' && (
-              <div style={{ marginBottom: '12px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 0' }}>
-                  <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)', fontWeight: 600 }}>
-                    👥 Clientes con compras anteriores en este local: <strong>{previousStoreClients.length}</strong>
-                  </span>
-                  {previousStoreClients.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setShowStoreClientsList(!showStoreClientsList)}
-                      className="btn btn-outline"
-                      style={{ padding: '3px 8px', fontSize: '0.72rem' }}
-                    >
-                      {showStoreClientsList ? 'Ocultar Lista' : 'Ver Clientes del Local'}
-                    </button>
-                  )}
-                </div>
-
-                {showStoreClientsList && previousStoreClients.length > 0 && (
-                  <div style={{
-                    background: '#FFFFFF',
-                    border: '1px solid var(--border-subtle)',
-                    borderRadius: 'var(--radius-sm)',
-                    maxHeight: '180px',
-                    overflowY: 'auto',
-                    marginTop: '6px',
-                    boxShadow: '0 2px 8px rgba(0,0,0,0.05)'
-                  }}>
-                    {previousStoreClients.map(client => {
-                      const count = clientPurchasesCountMap[client.id] || 0;
-                      const clientCard = getClientStoreCard(client);
-                      const cardStamps = clientCard ? Number(clientCard.currentStamps || 0) : 0;
-                      const cardTarget = clientCard ? Number(clientCard.stampsTarget || safeStore.stampsTarget || 6) : Number(safeStore.stampsTarget || 6);
-                      return (
-                        <div
-                          key={client.id}
-                          onClick={() => {
-                            setIdentifiedClient(client);
-                            setShowStoreClientsList(false);
-                          }}
-                          style={{
-                            padding: '8px 12px',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            borderBottom: '1px solid var(--border-subtle)',
-                            cursor: 'pointer'
-                          }}
-                          onMouseEnter={(e) => e.currentTarget.style.background = '#F9FAFB'}
-                          onMouseLeave={(e) => e.currentTarget.style.background = '#FFFFFF'}
-                        >
-                          <div>
-                            <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>{client.name}</div>
-                            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                              Cédula: {client.docId} • {count} {count === 1 ? 'compra anterior' : 'compras anteriores'}
-                            </div>
-                          </div>
-                          <span className="badge badge-accent" style={{ fontSize: '0.74rem' }}>
-                            ⭐ {cardStamps}/{cardTarget} sellos
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Identified Client Card */}
-            {identifiedClient ? (
-              <div style={{
-                background: '#FFFFFF',
-                border: '2px solid var(--c-primary)',
-                borderRadius: 'var(--radius-md)',
-                padding: '16px',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                flexWrap: 'wrap',
-                gap: '12px',
-                boxShadow: '0 4px 14px rgba(5, 150, 105, 0.12)'
-              }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                  <div style={{
-                    width: '44px',
-                    height: '44px',
-                    borderRadius: '50%',
-                    background: 'var(--c-primary)',
-                    border: '2px solid var(--c-accent)',
-                    color: '#fff',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    fontWeight: 800,
-                    fontSize: '1rem'
-                  }}>
-                    {identifiedClient.name.slice(0, 2).toUpperCase()}
-                  </div>
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      <strong style={{ fontSize: '1rem' }}>{identifiedClient.name}</strong>
-                      <span className="badge badge-primary">{identifiedClient.tier}</span>
-                    </div>
-                    <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
-                      Cédula: <strong>{identifiedClient.docId}</strong> • Tlf: {identifiedClient.phone}
-                    </div>
-                    {clientPurchasesCountMap[identifiedClient.id] > 0 && (
-                      <div style={{ fontSize: '0.72rem', color: 'var(--c-primary)', fontWeight: 700, marginTop: '2px' }}>
-                        ⭐ {clientPurchasesCountMap[identifiedClient.id]} compras previas registradas en este local
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                  {/* Cartilla de Sellos del Cliente en este Local */}
-                  {(() => {
-                    const clientCard = getClientStoreCard(identifiedClient);
-                    const currentStamps = clientCard ? Number(clientCard.currentStamps || 0) : 0;
-                    const targetStamps = clientCard ? Number(clientCard.stampsTarget || safeStore.stampsTarget || 6) : Number(safeStore.stampsTarget || 6);
-                    const rawRewards = (selectedStore.stampRewards && selectedStore.stampRewards.length > 0)
-                      ? selectedStore.stampRewards
-                      : (clientCard?.stampRewards || [
-                          { id: 'def_r', stamps: targetStamps, title: selectedStore.rewardTitle || 'Premio de Fidelidad', icon: '🎁' }
-                        ]);
-                    const rewards = [...rawRewards].sort((a, b) => Number(a.stamps) - Number(b.stamps));
-                    const canClaimAny = rewards.some(r => currentStamps >= Number(r.stamps));
-                    const nextReward = rewards.find(r => currentStamps < Number(r.stamps)) || rewards[rewards.length - 1];
-
-                    return (
-                      <div style={{
-                        background: canClaimAny ? '#F0FDF4' : '#FFFBEB',
-                        border: canClaimAny ? '1.5px solid #86EFAC' : '1.5px solid #FDE68A',
-                        padding: '8px 14px',
-                        borderRadius: 'var(--radius-sm)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '12px'
-                      }}>
-                        <div style={{
-                          width: '36px',
-                          height: '36px',
-                          borderRadius: '10px',
-                          background: canClaimAny ? '#DCFCE7' : '#FEF3C7',
-                          color: canClaimAny ? '#166534' : '#B45309',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          fontSize: '1.2rem',
-                          flexShrink: 0
-                        }}>
-                          {canClaimAny ? '🎁' : '⭐'}
-                        </div>
-                        <div>
-                          <div style={{ fontSize: '0.66rem', color: canClaimAny ? '#166534' : '#92400E', textTransform: 'uppercase', fontWeight: 800 }}>
-                            Tarjeta de Sellos
-                          </div>
-                          <div style={{ fontSize: '1.15rem', fontWeight: 800, color: canClaimAny ? '#166534' : '#92400E', lineHeight: 1.1 }}>
-                            {currentStamps} de {targetStamps} <span style={{ fontSize: '0.78rem' }}>sellos</span>
-                          </div>
-                          <div style={{ fontSize: '0.70rem', fontWeight: 700, color: canClaimAny ? '#15803D' : '#78350F' }}>
-                            {canClaimAny ? '🎉 ¡Premio listo para canjear!' : `Próximo: ${nextReward?.title || 'Premio'}`}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })()}
-
-                  {/* Botón: Ver Historial de Sellos del Cliente */}
-                  <button
-                    type="button"
-                    onClick={() => setShowClientStampsHistoryModal(true)}
-                    className="btn btn-secondary"
-                    style={{
-                      padding: '8px 14px',
-                      fontSize: '0.78rem',
-                      fontWeight: 800,
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '6px',
-                      borderRadius: 'var(--radius-sm)',
-                      background: '#FFFFFF',
-                      border: '1.5px solid var(--border-subtle)',
-                      boxShadow: '0 2px 6px rgba(0,0,0,0.03)',
-                      cursor: 'pointer'
-                    }}
-                    title="Ver historial de sellos y canjes aprobados en este local"
-                  >
-                    <History size={15} color="var(--c-primary)" />
-                    <span>Historial de Sellos ({clientStoreStampHistory.length})</span>
-                  </button>
-
-                  <button
-                    onClick={() => {
-                      setIdentifiedClient(null);
-                      if (activeQrCreditUsd > 0) handleCancelApprovedQrCredit();
-                    }}
-                    className="btn btn-outline"
-                    style={{ padding: '8px 12px', fontSize: '0.76rem', borderRadius: 'var(--radius-sm)' }}
-                  >
-                    Cambiar
-                  </button>
-                </div>
-
-                {/* Barra de Canje de Premios por Sellos para el Cajero */}
-                {(() => {
-                  const clientCard = (identifiedClient.loyaltyCards || []).find(c => c.storeId === safeStore.id);
-                  if (!clientCard) return null;
-                  const currentStamps = Number(clientCard.currentStamps || 0);
-                  const rawRewards = (selectedStore.stampRewards && selectedStore.stampRewards.length > 0)
-                    ? selectedStore.stampRewards
-                    : (clientCard.stampRewards || [{ id: 'def', stamps: Number(selectedStore.stampsTarget || 6), title: selectedStore.rewardTitle || 'Premio', icon: '🎁' }]);
-                  const rewards = [...rawRewards].sort((a, b) => Number(a.stamps) - Number(b.stamps));
-                  const claimable = rewards.filter(r => currentStamps >= Number(r.stamps));
-
-                  if (claimable.length === 0) return null;
-
-                  return (
-                    <div style={{
-                      marginTop: '10px',
-                      padding: '8px 12px',
-                      background: 'linear-gradient(135deg, #DCFCE7 0%, #F0FDF4 100%)',
-                      borderRadius: '10px',
-                      border: '1.5px solid #86EFAC',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      flexWrap: 'wrap',
-                      gap: '8px'
-                    }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.76rem', color: '#166534', fontWeight: 800 }}>
-                        <Gift size={16} color="#166534" />
-                        <span>¡{identifiedClient.name} tiene premios listos para canjear con sus sellos!</span>
-                      </div>
-                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                        {claimable.map((r, i) => (
-                          <button
-                            key={r.id || i}
-                            type="button"
-                            onClick={() => handleRedeemStampRewardInPos(r)}
-                            style={{
-                              background: '#166534',
-                              color: '#FFFFFF',
-                              border: 'none',
-                              borderRadius: '8px',
-                              padding: '5px 10px',
-                              fontSize: '0.72rem',
-                              fontWeight: 800,
-                              cursor: 'pointer',
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px',
-                              boxShadow: '0 2px 6px rgba(22, 101, 52, 0.3)'
-                            }}
-                            title={`Canjear "${r.title}" descontando ${r.stamps} sellos`}
-                          >
-                            <span>{r.icon || '🎁'}</span>
-                            <span>Entregar: {r.title} (-{r.stamps} sellos)</span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })()}
-              </div>
-            ) : (
-              <div style={{
-                padding: '14px',
-                textAlign: 'center',
-                background: '#FAFAFA',
-                borderRadius: 'var(--radius-md)',
-                border: '1.5px dashed var(--border-subtle)',
-                color: 'var(--text-muted)',
-                fontSize: '0.82rem'
-              }}>
-                <QrCode size={22} style={{ opacity: 0.6, marginBottom: '4px', color: 'var(--c-primary)' }} />
-                <div>Escribe la cédula o teléfono arriba para consultar si el cliente ya está registrado.</div>
-              </div>
-            )}
-          </div>
-
-          {/* Quick Commercial Rules Card in Left Column */}
-          <div className="glass-panel" style={{ padding: '18px' }}>
-            <h4 style={{ fontSize: '0.86rem', fontWeight: 800, marginBottom: '10px', color: 'var(--c-primary)' }}>
-              Reglas del Programa de Sellos
-            </h4>
-            <ul style={{ listStyle: 'none', padding: 0, fontSize: '0.78rem', color: 'var(--text-muted)', display: 'flex', flexDirection: 'column', gap: '6px' }}>
-              <li>• <strong>RS-01:</strong> Identificar al cliente con su cédula o teléfono antes de cobrar.</li>
-              <li>• <strong>RS-02:</strong> Monto mínimo de tu local: <strong>US${storeMinPurchase.toFixed(2)}</strong> por compra para acreditar sello.</li>
-              <li>• <strong>RS-03:</strong> <strong>+1 Sello Digital</strong> acreditado automáticamente a su tarjeta de fidelidad.</li>
-              <li>• <strong>RS-04:</strong> Tarjeta con premios escalonados configurados en el perfil de la tienda.</li>
-              <li>• <strong>RS-05:</strong> El cliente recibe notificación en su app móvil al pasar cerca o sellar.</li>
-            </ul>
-          </div>
-        </div>
-
-        {/* Right Column: Checkout Form & Stats */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
-          <div className="glass-panel" style={{ padding: '22px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '16px', flexWrap: 'wrap', gap: '8px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <Receipt size={20} color="var(--c-primary)" />
-                  <div>
-                    <h3 style={{ fontSize: '1.08rem', fontWeight: 800, margin: 0 }}>
-                      2. Facturación Contable Bimoneda
-                    </h3>
-                    <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                      Tasa oficial BCV: <strong>{config.vesExchangeRate} VES / USD</strong>
-                    </span>
-                  </div>
-                </div>
-
-                {/* Mode Switch: Factura por Ítems vs Venta Rápida (Oculto temporalmente por solicitud de catálogo y precios) */}
-                {false && (
-                <div style={{
-                  display: 'flex',
-                  background: '#FAF8F5',
-                  padding: '3px',
-                  borderRadius: '10px',
-                  border: '1px solid #EEDCD5'
-                }}>
-                  <button
-                    type="button"
-                    onClick={() => setBillingMode('ITEMS')}
-                    style={{
-                      padding: '6px 12px',
-                      borderRadius: '8px',
-                      border: 'none',
-                      fontSize: '0.75rem',
-                      fontWeight: 800,
-                      cursor: 'pointer',
-                      background: billingMode === 'ITEMS' ? 'var(--c-primary)' : 'transparent',
-                      color: billingMode === 'ITEMS' ? '#FFFFFF' : 'var(--text-muted)',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '5px',
-                      transition: 'all 0.15s ease'
-                    }}
-                  >
-                    <ShoppingCart size={13} />
-                    <span>Factura por Ítems ({cartItems.length})</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setBillingMode('QUICK')}
-                    style={{
-                      padding: '6px 12px',
-                      borderRadius: '8px',
-                      border: 'none',
-                      fontSize: '0.75rem',
-                      fontWeight: 800,
-                      cursor: 'pointer',
-                      background: billingMode === 'QUICK' ? 'var(--c-primary)' : 'transparent',
-                      color: billingMode === 'QUICK' ? '#FFFFFF' : 'var(--text-muted)',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '5px',
-                      transition: 'all 0.15s ease'
-                    }}
-                  >
-                    <Calculator size={13} />
-                    <span>Monto Rápido</span>
-                  </button>
-                </div>
-                )}
-              </div>
-
-              <form onSubmit={handleRegisterPurchase}>
-                {/* Reference & Tax Control input */}
-                <div className="form-group" style={{ marginBottom: '14px' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <label className="form-label" style={{ marginBottom: '2px' }}>
-                      N° Factura / Control Fiscal (RN-06)
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => setInvoiceRef(`FAC-${Date.now().toString().slice(-5)}`)}
-                      style={{ background: 'none', border: 'none', color: 'var(--c-primary)', fontSize: '0.74rem', cursor: 'pointer', fontWeight: 700 }}
-                    >
-                      + Generar N° Factura
-                    </button>
-                  </div>
-                  <input
-                    type="text"
-                    className="form-input"
-                    placeholder="Ej. FAC-01048"
-                    value={invoiceRef}
-                    onChange={(e) => setInvoiceRef(e.target.value)}
-                    style={{
-                      borderColor: isDuplicateRef ? 'var(--c-rose)' : undefined,
-                      textTransform: 'uppercase'
-                    }}
-                  />
-                </div>
-
-                {/* MODE A: FACTURACIÓN POR ÍTEMS & CATÁLOGO */}
-                {billingMode === 'ITEMS' && (
-                  <div style={{ marginBottom: '16px' }}>
-                    {/* Catalog Picker */}
-                    <div style={{
-                      background: '#FFFFFF',
-                      border: '1px solid var(--border-subtle)',
-                      borderRadius: 'var(--radius-md)',
-                      padding: '14px',
-                      marginBottom: '14px'
-                    }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
-                        <span style={{ fontSize: '0.80rem', fontWeight: 800, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <Package size={14} color="var(--c-primary)" />
-                          Agregar del Catálogo de {safeStore.name}
-                        </span>
-                        <div style={{ display: 'flex', gap: '6px' }}>
-                          <button
-                            type="button"
-                            onClick={() => setShowQuickItemModal(true)}
-                            className="btn btn-secondary"
-                            style={{ padding: '4px 10px', fontSize: '0.72rem', display: 'flex', alignItems: 'center', gap: '4px' }}
-                          >
-                            <Plus size={13} />
-                            <span>+ Ítem Manual</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setActiveTab('PRODUCTS_CATALOG')}
-                            className="btn btn-outline hide-on-mobile"
-                            style={{ padding: '4px 10px', fontSize: '0.72rem' }}
-                          >
-                            ⚙️ Catálogo
-                          </button>
-                        </div>
-                      </div>
-
-                      {/* Quick Search */}
-                      <input
-                        type="text"
-                        placeholder="Buscar producto o servicio..."
-                        value={productSearch}
-                        onChange={(e) => setProductSearch(e.target.value)}
-                        className="form-input"
-                        style={{ fontSize: '0.80rem', padding: '6px 10px', marginBottom: '10px' }}
-                      />
-
-                      {/* Product Chips */}
-                      {storeProducts.length === 0 ? (
-                        <div style={{ padding: '12px', textAlign: 'center', background: '#FAF8F5', borderRadius: '8px', fontSize: '0.76rem', color: 'var(--text-muted)' }}>
-                          No tienes productos guardados en esta tienda aún.{' '}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setProductForm({ code: '', name: '', category: 'Servicio', priceUsd: 10, taxType: 'GRAVABLE_16', isService: true, stock: 100 });
-                              setShowProductModal(true);
-                            }}
-                            style={{ background: 'none', border: 'none', color: 'var(--c-primary)', fontWeight: 800, cursor: 'pointer', textDecoration: 'underline' }}
-                          >
-                            + Crear primer producto
-                          </button>
-                          {' '}o añade un <strong>+ Ítem Manual</strong>.
-                        </div>
-                      ) : (
-                        <div style={{
-                          display: 'grid',
-                          gridTemplateColumns: 'repeat(auto-fill, minmax(170px, 1fr))',
-                          gap: '8px',
-                          maxHeight: '160px',
-                          overflowY: 'auto',
-                          paddingRight: '4px'
-                        }}>
-                          {storeProducts
-                            .filter(p => !productSearch.trim() || p.name.toLowerCase().includes(productSearch.toLowerCase()) || (p.code && p.code.toLowerCase().includes(productSearch.toLowerCase())))
-                            .map(p => {
-                              const pVes = ((parseFloat(p.priceUsd) || 0) * (config.vesExchangeRate || 1)).toFixed(2);
-                              return (
-                                <div
-                                  key={p.id}
-                                  onClick={() => handleAddToCart(p)}
-                                  style={{
-                                    padding: '8px 10px',
-                                    borderRadius: '8px',
-                                    border: '1px solid #EEDCD5',
-                                    background: '#FAF8F5',
-                                    cursor: 'pointer',
-                                    display: 'flex',
-                                    flexDirection: 'column',
-                                    justifyContent: 'space-between',
-                                    transition: 'all 0.15s ease'
-                                  }}
-                                  onMouseEnter={(e) => e.currentTarget.style.borderColor = 'var(--c-primary)'}
-                                  onMouseLeave={(e) => e.currentTarget.style.borderColor = '#EEDCD5'}
-                                  title="Haz clic para agregar a la factura"
-                                >
-                                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '4px', marginBottom: '3px' }}>
-                                    <span style={{ fontWeight: 700, fontSize: '0.78rem', color: 'var(--text-main)', lineHeight: 1.2 }}>
-                                      {p.name}
-                                    </span>
-                                    <span style={{
-                                      fontSize: '0.60rem',
-                                      fontWeight: 800,
-                                      padding: '1px 5px',
-                                      borderRadius: '4px',
-                                      background: p.taxType === 'EXENTO_0' ? '#E0F2FE' : '#DCFCE7',
-                                      color: p.taxType === 'EXENTO_0' ? '#0369A1' : '#15803D'
-                                    }}>
-                                      {p.taxType === 'EXENTO_0' ? 'Exento' : '16%'}
-                                    </span>
-                                  </div>
-                                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
-                                    <span style={{ fontSize: '0.86rem', fontWeight: 800, color: 'var(--c-primary)' }}>
-                                      ${parseFloat(p.priceUsd).toFixed(2)}
-                                    </span>
-                                    <span style={{ fontSize: '0.66rem', color: 'var(--text-muted)' }}>
-                                      Bs. {pVes}
-                                    </span>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Cart / Invoice Items Table */}
-                    <div style={{
-                      background: '#FFFFFF',
-                      border: '1.5px solid var(--border-subtle)',
-                      borderRadius: 'var(--radius-md)',
-                      padding: '14px',
-                      marginBottom: '14px'
-                    }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-                        <strong style={{ fontSize: '0.86rem', color: 'var(--text-main)' }}>
-                          Renglones de la Factura ({cartItems.length})
-                        </strong>
-                        {cartItems.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => setCartItems([])}
-                            style={{ background: 'none', border: 'none', color: 'var(--c-rose)', fontSize: '0.72rem', cursor: 'pointer', fontWeight: 700 }}
-                          >
-                            Vaciar Carrito
-                          </button>
-                        )}
-                      </div>
-
-                      {cartItems.length === 0 ? (
-                        <div style={{
-                          padding: '24px 16px',
-                          textAlign: 'center',
-                          color: 'var(--text-muted)',
-                          fontSize: '0.80rem',
-                          border: '1px dashed #E5E7EB',
-                          borderRadius: '8px',
-                          background: '#FAFAFA'
-                        }}>
-                          🛒 Factura vacía. Selecciona un producto arriba o pulsa <strong>"+ Ítem Manual"</strong> para facturar.
-                        </div>
-                      ) : (
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                          {cartItems.map((item) => {
-                            const rowTotalUsd = (parseFloat(item.priceUsd) || 0) * (parseInt(item.quantity) || 1);
-                            const rowTotalVes = rowTotalUsd * (config.vesExchangeRate || 1);
-                            return (
-                              <div
-                                key={item.id}
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'space-between',
-                                  padding: '8px 10px',
-                                  background: '#FAF8F5',
-                                  borderRadius: '8px',
-                                  border: '1px solid #EEDCD5',
-                                  gap: '10px',
-                                  flexWrap: 'wrap'
-                                }}
-                              >
-                                <div style={{ minWidth: '130px', flex: 1 }}>
-                                  <div style={{ fontWeight: 700, fontSize: '0.82rem', color: 'var(--text-main)' }}>
-                                    {item.name}
-                                  </div>
-                                  <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                    <span>${parseFloat(item.priceUsd).toFixed(2)} c/u</span>
-                                    <span>•</span>
-                                    <span style={{ color: item.taxType === 'EXENTO_0' ? '#0369A1' : '#15803D', fontWeight: 700 }}>
-                                      {item.taxType === 'EXENTO_0' ? 'Exento (0%)' : 'Gravable (16% IVA)'}
-                                    </span>
-                                  </div>
-                                </div>
-
-                                {/* Stepper */}
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleUpdateItemQty(item.id, -1)}
-                                    style={{
-                                      width: '24px',
-                                      height: '24px',
-                                      borderRadius: '6px',
-                                      border: '1px solid #CBD5E1',
-                                      background: '#FFFFFF',
-                                      fontSize: '0.85rem',
-                                      fontWeight: 800,
-                                      cursor: 'pointer',
-                                      display: 'flex',
-                                      alignItems: 'center',
-                                      justifyContent: 'center'
-                                    }}
-                                  >
-                                    -
-                                  </button>
-                                  <span style={{ fontWeight: 800, fontSize: '0.86rem', minWidth: '18px', textAlign: 'center' }}>
-                                    {item.quantity}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleUpdateItemQty(item.id, 1)}
-                                    style={{
-                                      width: '24px',
-                                      height: '24px',
-                                      borderRadius: '6px',
-                                      border: '1px solid #CBD5E1',
-                                      background: '#FFFFFF',
-                                      fontSize: '0.85rem',
-                                      fontWeight: 800,
-                                      cursor: 'pointer',
-                                      display: 'flex',
-                                      alignItems: 'center',
-                                      justifyContent: 'center'
-                                    }}
-                                  >
-                                    +
-                                  </button>
-                                </div>
-
-                                {/* Row Total */}
-                                <div style={{ textAlign: 'right', minWidth: '85px' }}>
-                                  <div style={{ fontWeight: 800, fontSize: '0.88rem', color: 'var(--c-primary)' }}>
-                                    ${rowTotalUsd.toFixed(2)}
-                                  </div>
-                                  <div style={{ fontSize: '0.66rem', color: 'var(--text-muted)' }}>
-                                    Bs. {rowTotalVes.toFixed(2)}
-                                  </div>
-                                </div>
-
-                                {/* Remove Button */}
-                                <button
-                                  type="button"
-                                  onClick={() => handleRemoveFromCart(item.id)}
-                                  style={{
-                                    background: 'none',
-                                    border: 'none',
-                                    color: 'var(--c-rose)',
-                                    cursor: 'pointer',
-                                    padding: '4px',
-                                    display: 'flex',
-                                    alignItems: 'center'
-                                  }}
-                                  title="Quitar ítem"
-                                >
-                                  <Trash2 size={15} />
-                                </button>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Accounting Breakdown */}
-                    {cartItems.length > 0 && (
-                      <div style={{
-                        background: '#FAF8F5',
-                        border: '1.5px solid #EEDCD5',
-                        borderRadius: 'var(--radius-md)',
-                        padding: '14px',
-                        marginBottom: '14px'
-                      }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                          <span style={{ fontSize: '0.74rem', textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 800, color: 'var(--c-primary)' }}>
-                            Desglose Contable Fiscal (Bimoneda)
-                          </span>
-                          <span style={{ fontSize: '0.70rem', color: '#15803D', background: '#DCFCE7', padding: '2px 8px', borderRadius: '12px', fontWeight: 700 }}>
-                            ✓ Precios con IVA Incluido
-                          </span>
-                        </div>
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', fontSize: '0.80rem' }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                            <span style={{ color: 'var(--text-muted)' }}>Base Imponible Gravable:</span>
-                            <strong>${cartTaxable16BaseUsd.toFixed(2)} ({ (cartTaxable16BaseUsd * config.vesExchangeRate).toFixed(2) } VES)</strong>
-                          </div>
-                          {cartExemptUsd > 0 && (
-                            <div style={{ display: 'flex', justifyContent: 'space-between', color: '#0369A1' }}>
-                              <span>Ventas Exentas (0% IVA):</span>
-                              <strong>${cartExemptUsd.toFixed(2)} ({ (cartExemptUsd * config.vesExchangeRate).toFixed(2) } VES)</strong>
-                            </div>
-                          )}
-                          {cartTax16Usd > 0 && (
-                            <div style={{ display: 'flex', justifyContent: 'space-between', color: '#15803D' }}>
-                              <span>IVA Determinado (16% Incluido en PVP):</span>
-                              <strong>${cartTax16Usd.toFixed(2)} ({ (cartTax16Usd * config.vesExchangeRate).toFixed(2) } VES)</strong>
-                            </div>
-                          )}
-                          <div style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            alignItems: 'center',
-                            borderTop: '1.5px solid #EEDCD5',
-                            paddingTop: '6px',
-                            marginTop: '3px',
-                            fontSize: '0.96rem'
-                          }}>
-                            <span style={{ fontWeight: 800, color: 'var(--text-main)' }}>Total Factura (PVP):</span>
-                            <div style={{ textAlign: 'right' }}>
-                              <strong style={{ color: 'var(--c-primary)', fontSize: '1.15rem' }}>
-                                US${cartGrossTotalUsd.toFixed(2)}
-                              </strong>
-                              <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', fontWeight: 700 }}>
-                                Bs. { (cartGrossTotalUsd * config.vesExchangeRate).toFixed(2) } VES
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* MODE B: VENTA RÁPIDA POR MONTO DIRECTO */}
-                {billingMode === 'QUICK' && (
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '12px', marginBottom: '14px' }}>
-                    {/* Currency selector */}
-                    <div className="form-group">
-                      <label className="form-label">Moneda de Pago</label>
-                      <div style={{ display: 'flex', gap: '6px' }}>
-                        <button
-                          type="button"
-                          onClick={() => setCurrency('USD')}
-                          className="btn"
-                          style={{
-                            flex: 1,
-                            padding: '9px',
-                            background: currency === 'USD' ? 'var(--c-primary)' : '#FFFFFF',
-                            color: currency === 'USD' ? '#fff' : 'var(--text-main)',
-                            border: currency === 'USD' ? '1.5px solid var(--c-primary)' : '1px solid var(--border-subtle)',
-                            borderBottom: currency === 'USD' ? '3px solid var(--c-accent)' : undefined
-                          }}
-                        >
-                          USD ($ Dólar)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setCurrency('VES')}
-                          className="btn"
-                          style={{
-                            flex: 1,
-                            padding: '9px',
-                            background: currency === 'VES' ? 'var(--c-primary)' : '#FFFFFF',
-                            color: currency === 'VES' ? '#fff' : 'var(--text-main)',
-                            border: currency === 'VES' ? '1.5px solid var(--c-primary)' : '1px solid var(--border-subtle)',
-                            borderBottom: currency === 'VES' ? '3px solid var(--c-accent)' : undefined
-                          }}
-                        >
-                          VES (Bs. Digital)
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Amount input */}
-                    <div className="form-group">
-                      <label className="form-label">
-                        Monto Total ({currency})
-                      </label>
-                      <input
-                        type="number"
-                        step="0.01"
-                        min="0"
-                        className="form-input"
-                        placeholder={currency === 'USD' ? 'Ej. 35.00' : 'Ej. 1380.00'}
-                        value={amountInput}
-                        onChange={(e) => setAmountInput(e.target.value)}
-                        required={billingMode === 'QUICK'}
-                        style={{ fontSize: '1.1rem', fontWeight: 700 }}
-                      />
-                    </div>
-                  </div>
-                )}
-
-                {/* 3. SECCIÓN: APLICAR CUPÓN DE SALDO ANTERIOR */}
-                <div style={{
-                  background: '#FAF4EE',
-                  border: '1.5px solid var(--c-primary)',
-                  borderRadius: 'var(--radius-md)',
-                  padding: '16px',
-                  marginBottom: '16px'
-                }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      <Gift size={20} color="var(--c-primary)" />
-                      <div>
-                        <strong style={{ fontSize: '0.94rem', color: 'var(--c-primary)' }}>
-                          ¿El cliente desea canjear un premio de su tarjeta de sellos?
-                        </strong>
-                        <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
-                          {(() => {
-                            const clientCard = (identifiedClient?.loyaltyCards || []).find(c => isMatchStore(c.storeId, safeStore.id, c.storeName, safeStore.name));
-                            const currentStamps = clientCard ? Number(clientCard.currentStamps || 0) : 0;
-                            const targetStamps = clientCard ? Number(clientCard.stampsTarget || safeStore.stampsTarget || 6) : Number(safeStore.stampsTarget || 6);
-                            return identifiedClient 
-                              ? `Sellos acumulados en este local: ${currentStamps} de ${targetStamps} sellos`
-                              : 'Identifica al cliente arriba para verificar beneficios y sellos acumulados';
-                          })()}
-                        </div>
-                      </div>
-                    </div>
-
-                    {!activeQrCreditUsd && !wantsApplyCoupon && (
-                      <button
-                        type="button"
-                        disabled={!identifiedClient}
-                        onClick={() => setWantsApplyCoupon(true)}
-                        className="btn btn-primary"
-                        style={{ padding: '8px 14px', fontSize: '0.82rem', display: 'flex', alignItems: 'center', gap: '6px' }}
-                      >
-                        <QrCode size={15} />
-                        <span>Habilitar Canje / Mostrar QR</span>
-                      </button>
-                    )}
-                  </div>
-
-                  {/* SECCIÓN DE CUPONES PROMOCIONALES / DESCUENTO DEL CLIENTE */}
-                  {identifiedClient && clientAvailableCoupons.length > 0 && (
-                    <div style={{
-                      background: '#F0FDF4',
-                      border: '1.5px solid #86EFAC',
-                      borderRadius: '12px',
-                      padding: '12px 14px',
-                      marginTop: '10px',
-                      marginBottom: '10px'
-                    }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.84rem', fontWeight: 900, color: '#166534' }}>
-                          <span>🎟️ Cupones Promocionales de este Cliente ({clientAvailableCoupons.length})</span>
-                        </div>
-                        <span style={{ fontSize: '0.70rem', color: '#15803D', fontWeight: 700 }}>
-                          {selectedSaleCoupon ? '✓ 1 cupón en uso' : 'Selecciona para aplicar'}
-                        </span>
-                      </div>
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                        {clientAvailableCoupons.map(coupon => {
-                          const isSelected = selectedSaleCoupon?.id === coupon.id;
-                          return (
-                            <div
-                              key={coupon.id}
-                              style={{
-                                background: isSelected ? '#DCFCE7' : '#FFFFFF',
-                                border: isSelected ? '2px solid #16A34A' : '1px solid #BBF7D0',
-                                borderRadius: '10px',
-                                padding: '9px 12px',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'space-between',
-                                gap: '12px'
-                              }}
-                            >
-                              <div style={{ flex: 1, minWidth: 0 }}>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                                  <strong style={{ fontSize: '0.86rem', color: '#14532D' }}>
-                                    {coupon.rewardTitle || coupon.title}
-                                  </strong>
-                                  <span style={{
-                                    fontSize: '0.70rem',
-                                    fontFamily: 'monospace',
-                                    background: '#F1F5F9',
-                                    color: '#475569',
-                                    padding: '1px 6px',
-                                    borderRadius: '6px',
-                                    fontWeight: 700
-                                  }}>
-                                    {coupon.voucherCode}
-                                  </span>
-                                  {coupon.isWelcomeCoupon && (
-                                    <span style={{ fontSize: '0.66rem', background: '#FFEDD5', color: '#C2410C', padding: '1px 5px', borderRadius: '4px', fontWeight: 800 }}>
-                                      Bienvenida 🎁
-                                    </span>
-                                  )}
-                                </div>
-                                {coupon.description && (
-                                  <div style={{ fontSize: '0.72rem', color: '#166534', marginTop: '2px' }}>
-                                    {coupon.description}
-                                  </div>
-                                )}
-                              </div>
-                              <div>
-                                {isSelected ? (
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                    <span style={{ fontSize: '0.74rem', fontWeight: 900, color: '#15803D' }}>
-                                      ✓ Aplicado
-                                    </span>
-                                    <button
-                                      type="button"
-                                      onClick={() => setSelectedSaleCoupon(null)}
-                                      style={{
-                                        background: '#FEE2E2',
-                                        border: '1px solid #FCA5A5',
-                                        color: '#B91C1C',
-                                        padding: '4px 8px',
-                                        borderRadius: '8px',
-                                        fontSize: '0.72rem',
-                                        fontWeight: 800,
-                                        cursor: 'pointer'
-                                      }}
-                                    >
-                                      Quitar
-                                    </button>
-                                  </div>
-                                ) : (
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                                    <button
-                                      type="button"
-                                      onClick={() => setSelectedSaleCoupon(coupon)}
-                                      className="btn"
-                                      style={{
-                                        background: '#16A34A',
-                                        color: '#FFFFFF',
-                                        border: 'none',
-                                        padding: '6px 10px',
-                                        borderRadius: '8px',
-                                        fontSize: '0.74rem',
-                                        fontWeight: 800,
-                                        cursor: 'pointer',
-                                        boxShadow: '0 2px 6px rgba(22, 163, 74, 0.25)'
-                                      }}
-                                    >
-                                      🛒 Usar con Venta
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleRedeemCouponWithoutSale(coupon)}
-                                      className="btn"
-                                      style={{
-                                        background: '#0F172A',
-                                        color: '#FFFFFF',
-                                        border: 'none',
-                                        padding: '6px 10px',
-                                        borderRadius: '8px',
-                                        fontSize: '0.74rem',
-                                        fontWeight: 800,
-                                        cursor: 'pointer'
-                                      }}
-                                      title="Canjear cupón directamente sin registrar monto de venta"
-                                    >
-                                      ⚡ Usar sin Venta
-                                    </button>
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Estado informativo si no tiene solicitudes pendientes */}
-                  {identifiedClient && pendingRedemptionsForStore.length === 0 && !activeQrCreditUsd && clientAvailableCoupons.length === 0 && (
-                    <div style={{ fontSize: '0.78rem', color: 'var(--text-dim)', fontStyle: 'italic', marginTop: '8px' }}>
-                      ℹ️ El cliente no tiene cupones ni solicitudes pendientes en este local. Acumulará +1 sello al completar su compra.
-                    </div>
-                  )}
-
-                  {/* Panel activo cuando el cajero presiona "Habilitar Canje / Mostrar QR" */}
-                  {wantsApplyCoupon && !activeQrCreditUsd && (
-                    <div style={{
-                      background: '#FFFFFF',
-                      border: '1.5px dashed var(--c-primary)',
-                      borderRadius: 'var(--radius-sm)',
-                      padding: '16px',
-                      marginTop: '12px'
-                    }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-                        <div style={{ fontWeight: 800, fontSize: '0.88rem', color: 'var(--c-primary)' }}>
-                          📲 Canje de Premio o Acreditación por Mostrador
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setWantsApplyCoupon(false)}
-                          className="btn btn-outline"
-                          style={{ padding: '3px 8px', fontSize: '0.72rem' }}
-                        >
-                          Cerrar
-                        </button>
-                      </div>
-
-                      <p style={{ fontSize: '0.82rem', color: 'var(--text-main)', marginBottom: '14px', lineHeight: 1.45 }}>
-                        Pide al cliente que muestre su <strong>código QR personal</strong> desde su app <strong>fidely CLUB</strong> o que escanee el código QR de mostrador para acreditar su sello o canjear sus premios acumulados.
-                      </p>
-
-                      <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
-                        <button
-                          type="button"
-                          onClick={() => setShowStoreQrModal(true)}
-                          className="btn btn-secondary"
-                          style={{ padding: '8px 14px', fontSize: '0.82rem', display: 'flex', alignItems: 'center', gap: '6px' }}
-                        >
-                          <QrCode size={16} />
-                          <span>Mostrar QR de Mostrador en Grande</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setShowPosCameraScanner(true)}
-                          className="btn btn-primary"
-                          style={{ padding: '8px 14px', fontSize: '0.82rem', display: 'flex', alignItems: 'center', gap: '6px' }}
-                        >
-                          <Camera size={16} />
-                          <span>Escanear QR de Cliente con Cámara</span>
-                        </button>
-                      </div>
-
-                      {/* Lista de solicitudes entrantes de este cliente si las hay */}
-                      {pendingRedemptionsForStore.length > 0 && (
-                        <div style={{ marginTop: '14px', borderTop: '1px solid var(--border-subtle)', paddingTop: '12px' }}>
-                          <div style={{ fontSize: '0.82rem', fontWeight: 800, color: '#15803D', marginBottom: '8px' }}>
-                            🔔 Solicitudes de Cupón recibidas en mostrador:
-                          </div>
-                          {pendingRedemptionsForStore.map(req => (
-                            <div key={req.id} style={{
-                              background: '#F0FDF4',
-                              border: '1.5px solid #86EFAC',
-                              borderRadius: '8px',
-                              padding: '10px 14px',
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              gap: '10px',
-                              marginBottom: '6px'
-                            }}>
-                              <div>
-                                <strong style={{ fontSize: '0.9rem' }}>{req.clientName}</strong>
-                                <div style={{ fontSize: '0.78rem', color: '#166534' }}>
-                                  Cupón: {req.rewardTitle} (-{req.pointsCost} pts = <strong>-US${req.nominalValueUsd?.toFixed(2)}</strong>)
-                                </div>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => handleApprovePendingRedemption(req)}
-                                className="btn btn-primary"
-                                style={{ padding: '6px 12px', fontSize: '0.8rem' }}
-                              >
-                                ✓ Aprobar Cupón
-                              </button>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Cupón ya aplicado con éxito */}
-                  {activeQrCreditUsd > 0 && (
-                    <div style={{
-                      background: '#F0FDF4',
-                      border: '2px solid #22C55E',
-                      borderRadius: 'var(--radius-sm)',
-                      padding: '12px 16px',
-                      marginTop: '10px',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '12px',
-                      flexWrap: 'wrap'
-                    }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                        <div style={{
-                          width: '32px',
-                          height: '32px',
-                          borderRadius: '50%',
-                          background: '#15803D',
-                          color: '#FFFFFF',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          fontWeight: 800,
-                          flexShrink: 0
-                        }}>
-                          <Check size={18} strokeWidth={3} />
-                        </div>
-                        <div>
-                          <div style={{ fontWeight: 800, fontSize: '0.92rem', color: '#14532D' }}>
-                            ✓ Cupón de Descuento Aplicado: -US${activeQrCreditUsd.toFixed(2)}
-                          </div>
-                          <div style={{ fontSize: '0.74rem', color: '#166534' }}>
-                            Descontado del saldo de recompensas del cliente por visitas anteriores.
-                          </div>
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={handleCancelApprovedQrCredit}
-                        className="btn btn-outline"
-                        style={{
-                          padding: '5px 10px',
-                          fontSize: '0.72rem',
-                          color: '#9F1239',
-                          borderColor: '#FECDD3',
-                          background: '#FFFFFF'
-                        }}
-                      >
-                        Quitar Cupón
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                {/* 4. RESUMEN DE COBRO Y ACLARACIÓN DE PUNTOS (CERO CONFUSIÓN) */}
-                <div style={{
-                  background: '#FFFFFF',
-                  border: '2px solid var(--border-subtle)',
-                  borderRadius: 'var(--radius-md)',
-                  padding: '18px',
-                  marginBottom: '18px',
-                  boxShadow: '0 4px 14px rgba(0,0,0,0.04)'
-                }}>
-                  {/* Bloque 1: TOTAL A COBRAR EN CAJA HOY */}
-                  <div style={{ borderBottom: '1px solid var(--border-subtle)', paddingBottom: '14px', marginBottom: '14px' }}>
-                    <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 800, letterSpacing: '0.05em' }}>
-                      1. Monto a Cobrar en Caja Hoy
-                    </div>
-                    
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '8px', fontSize: '0.92rem' }}>
-                      <span style={{ color: 'var(--text-muted)' }}>Monto de la Compra:</span>
-                      <span style={{ fontWeight: 700 }}>US${amountUsd.toFixed(2)} {currency === 'VES' && `(${amountVes.toFixed(2)} VES)`}</span>
-                    </div>
-
-                    {activeQrCreditUsd > 0 && (
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '4px', fontSize: '0.92rem', color: '#15803D' }}>
-                        <span>Descuento / Premio Aplicado:</span>
-                        <span style={{ fontWeight: 800 }}>-US${activeQrCreditUsd.toFixed(2)}</span>
-                      </div>
-                    )}
-
-                    {activeCouponDiscountUsd > 0 && (
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '4px', fontSize: '0.92rem', color: '#15803D' }}>
-                        <span>Cupón Promocional ({selectedSaleCoupon?.voucherCode}):</span>
-                        <span style={{ fontWeight: 800 }}>-US${activeCouponDiscountUsd.toFixed(2)}</span>
-                      </div>
-                    )}
-
-                    {selectedSaleCoupon && activeCouponDiscountUsd === 0 && (
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '4px', fontSize: '0.86rem', color: '#15803D' }}>
-                        <span>Beneficio de Cupón ({selectedSaleCoupon?.voucherCode}):</span>
-                        <span style={{ fontWeight: 800 }}>{selectedSaleCoupon.rewardTitle || selectedSaleCoupon.title} (✓ Se marcará USADO)</span>
-                      </div>
-                    )}
-
-                    <div style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'baseline',
-                      marginTop: '10px',
-                      paddingTop: '10px',
-                      borderTop: '1.5px dashed var(--border-subtle)'
-                    }}>
-                      <span style={{ fontSize: '1.02rem', fontWeight: 800, color: 'var(--text-main)' }}>
-                        TOTAL A COBRAR EN CAJA:
-                      </span>
-                      <span style={{ fontSize: '1.35rem', fontWeight: 900, color: 'var(--c-primary)' }}>
-                        US${netAmountUsd.toFixed(2)}
-                        {currency === 'VES' && (
-                          <span style={{ fontSize: '0.92rem', fontWeight: 700, color: 'var(--text-muted)', marginLeft: '6px' }}>
-                            ({netAmountVes.toFixed(2)} VES)
-                          </span>
-                        )}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Bloque 2: PUNTOS QUE ACUMULARÁ PARA SU PRÓXIMA COMPRA */}
-                  <div style={{
-                    background: isEligible ? '#FFFDF5' : '#F9FAFB',
-                    border: isEligible ? '2px solid #F59E0B' : '1px solid #E5E7EB',
-                    borderRadius: 'var(--radius-sm)',
-                    padding: '14px',
-                  }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        <Sparkles size={18} color={isEligible ? '#15803D' : '#9CA3AF'} />
-                        <span style={{ fontWeight: 800, fontSize: '0.92rem', color: isEligible ? '#15803D' : 'var(--text-muted)' }}>
-                          {isEligible ? '🎯 +1 SELLO DE FIDELIDAD ACREDITADO' : `Compra menor a US$${storeMinPurchase.toFixed(2)} no genera sello`}
-                        </span>
-                      </div>
-                      {isEligible && (
-                        <span className="badge badge-accent" style={{ fontSize: '0.78rem', fontWeight: 800 }}>
-                          Tarjeta de Recompensas
-                        </span>
-                      )}
-                    </div>
-
-                    {/* Aclaración Anti-Confusión para el Vendedor */}
-                    <div style={{
-                      marginTop: '10px',
-                      padding: '8px 12px',
-                      background: isEligible ? '#F0FDF4' : '#F3F4F6',
-                      borderRadius: '6px',
-                      fontSize: '0.8rem',
-                      color: isEligible ? '#166534' : 'var(--text-dim)',
-                      lineHeight: 1.45,
-                      fontWeight: 600
-                    }}>
-                      {isEligible ? (
-                        <>
-                          🎯 <strong>Tarjeta de Sellos:</strong> Se sumará <strong>+1 sello</strong> a la tarjeta digital del cliente para ayudarle a desbloquear sus premios escalonados en este comercio.
-                        </>
-                      ) : (
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
-                          <span>ℹ️ Solo las compras a partir de US${storeMinPurchase.toFixed(2)} (definido por tu tienda) acreditan un sello en la tarjeta del cliente.</span>
-                          <button
-                            type="button"
-                            onClick={() => setShowStoreProfileModal(true)}
-                            style={{
-                              background: 'none',
-                              border: 'none',
-                              color: 'var(--c-primary)',
-                              fontSize: '0.76rem',
-                              fontWeight: 800,
-                              cursor: 'pointer',
-                              textDecoration: 'underline',
-                              padding: '2px 4px'
-                            }}
-                          >
-                            Modificar Mínimo
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Action Buttons: Split Payment vs Fast Pay */}
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                  <button
-                    type="button"
-                    disabled={!identifiedClient || isDuplicateRef || rawAmount <= 0}
-                    onClick={() => {
-                      // Moneda por defecto para el primer campo
-                      const initialMethod = currency === 'USD' ? 'cashUsd' : 'cashVes';
-                      setSelectedPaymentMethod(initialMethod);
-                      setMixedActiveMethods([initialMethod]);
-                      setPaymentBreakdown({
-                        cashUsd: initialMethod === 'cashUsd' ? netAmountUsd.toFixed(2) : '',
-                        cashVes: initialMethod === 'cashVes' ? netAmountVes.toFixed(2) : '',
-                        posDebitVes: '',
-                        pagoMovilVes: '',
-                        pagoMovilRef: '',
-                        zelleUsd: '',
-                        zelleRef: '',
-                        transferVes: '',
-                        transferRef: ''
-                      });
-                      setShowSplitPaymentModal(true);
-                    }}
-                    className="btn btn-accent"
-                    style={{
-                      width: '100%',
-                      padding: '13px 18px',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: '4px',
-                      borderRadius: 'var(--radius-md)',
-                      boxShadow: '0 4px 14px rgba(222, 139, 118, 0.35)'
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', fontSize: '1.02rem', fontWeight: 900 }}>
-                      <Wallet size={19} color="#080018" />
-                      <span>
-                        💳 Cobro Mixto Multimoneda ($ y Bs.)
-                      </span>
-                    </div>
-                    <div style={{ fontSize: '0.78rem', fontWeight: 700, opacity: 0.9 }}>
-                      Liquidar con Efectivo $, Efectivo Bs, Pago Móvil, Punto de Venta o Zelle
-                    </div>
-                  </button>
-
-                  <button
-                    type="submit"
-                    disabled={!identifiedClient || isDuplicateRef || rawAmount <= 0}
-                    className="btn btn-secondary"
-                    style={{
-                      width: '100%',
-                      padding: '10px 16px',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: '6px',
-                      fontSize: '0.86rem',
-                      fontWeight: 700
-                    }}
-                  >
-                    <CheckCircle2 size={16} />
-                    <span>
-                      ⚡ Cobro Rápido Directo: US${netAmountUsd.toFixed(2)} ({netAmountVes.toFixed(2)} VES)
-                      {rawAmount >= storeMinPurchase ? ' (+1 Sello)' : ''}
-                    </span>
-                  </button>
-                </div>
-              </form>
-            </div>
-
-            {/* Quick Shift Recap in Right Column */}
-            <div className="glass-panel" style={{ padding: '16px 20px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
-                <span style={{ fontSize: '0.82rem', fontWeight: 800, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <ShieldCheck size={16} color="var(--c-primary)" />
-                  Actividad de Sucursal Hoy
-                </span>
                 <button
                   type="button"
-                  onClick={() => setActiveTab('SHIFT_SUMMARY')}
-                  className="hide-on-mobile"
-                  style={{ background: 'transparent', border: 'none', color: 'var(--c-primary)', fontSize: '0.74rem', fontWeight: 700, cursor: 'pointer', textDecoration: 'underline' }}
+                  onClick={() => setActiveTab('QR_DISPLAY')}
+                  className="topbar-circle-btn hide-on-mobile"
+                  title="Ver código QR de mostrador"
                 >
-                  Ver Arqueo Completo →
+                  <QrCode size={17} color={activeTab === 'QR_DISPLAY' ? '#70092B' : '#2A0814'} />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMobilePosMode(true);
+                    try { localStorage.setItem('fidely_pos_mobile_mode', 'true'); } catch (e) { }
+                  }}
+                  className="topbar-circle-btn"
+                  title="Abrir vista compacta de mostrador para teléfono"
+                >
+                  <Smartphone size={17} color="#70092B" />
+                  {pendingRedemptionsForStore.length > 0 && (
+                    <span style={{
+                      position: 'absolute',
+                      top: '-3px',
+                      right: '-3px',
+                      background: '#EF4444',
+                      color: '#FFFFFF',
+                      borderRadius: '9999px',
+                      padding: '1px 5px',
+                      fontSize: '0.60rem',
+                      fontWeight: 900,
+                      border: '1.5px solid #FFFFFF'
+                    }}>
+                      {pendingRedemptionsForStore.length}
+                    </span>
+                  )}
                 </button>
               </div>
+            </header>
 
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 90px), 1fr))', gap: '10px' }}>
-                <div style={{ background: '#FAF8F5', padding: '10px 12px', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
-                  <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>Ventas Hoy</div>
-                  <div style={{ fontSize: '1rem', fontWeight: 800, color: 'var(--text-main)' }}>{purchases.length}</div>
-                </div>
-                <div style={{ background: '#FAF8F5', padding: '10px 12px', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
-                  <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>Total USD</div>
-                  <div style={{ fontSize: '1rem', fontWeight: 800, color: 'var(--c-primary)' }}>${shiftTotalUsd.toFixed(2)}</div>
-                </div>
-                <div style={{ background: '#FAF8F5', padding: '10px 12px', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
-                  <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>Sellos Entregados</div>
-                  <div style={{ fontSize: '1rem', fontWeight: 800, color: '#15803D' }}>+{shiftPointsIssued}</div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+            {/* Workspace Body Area */}
+            <div className="pos-workspace-content">
 
-          {/* MODULE 2: SOLICITUDES QR EN TIEMPO REAL */}
-      {activeTab === 'PENDING_REQUESTS' && (
-        <div style={{ maxWidth: '960px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '20px' }}>
-          {/* Header */}
-          <div className="glass-panel" style={{ padding: '20px 24px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '14px' }}>
-            <div>
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '4px 12px', borderRadius: '20px', background: 'var(--c-secondary-soft)', color: 'var(--c-primary)', fontWeight: 800, fontSize: '0.75rem', marginBottom: '8px' }}>
-                <Clock size={13} />
-                <span>Cola en Tiempo Real • {safeStore.name}</span>
-              </div>
-              <h2 style={{ fontSize: '1.35rem', fontWeight: 800, color: 'var(--text-main)', margin: '0 0 4px' }}>
-                Solicitudes QR de Sellos & Recompensas
-              </h2>
-              <p style={{ fontSize: '0.82rem', color: 'var(--text-muted)', margin: 0 }}>
-                Cada vez que un cliente escanea el código QR de tu mostrador, su solicitud de sello aparece aquí para tu aprobación inmediata.
-              </p>
-            </div>
-
-            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-              <button
-                type="button"
-                onClick={() => setActiveTab('QR_DISPLAY')}
-                className="btn btn-secondary"
-                style={{ padding: '8px 14px', fontSize: '0.8rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-              >
-                <QrCode size={15} />
-                <span>Ver QR de Mostrador</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Pending Requests List */}
-          {pendingRedemptionsForStore.length === 0 ? (
-            <div className="glass-panel" style={{ padding: '40px 24px', textAlign: 'center' }}>
-              <div style={{
-                width: '64px',
-                height: '64px',
-                borderRadius: '50%',
-                background: 'var(--c-secondary-soft)',
-                color: 'var(--c-primary)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                margin: '0 auto 16px'
-              }}>
-                <CheckCircle2 size={32} />
-              </div>
-              <h3 style={{ fontSize: '1.1rem', fontWeight: 800, color: 'var(--text-main)', margin: '0 0 6px' }}>
-                ¡Todo al día! No hay solicitudes pendientes
-              </h3>
-              <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', maxWidth: '420px', margin: '0 auto 20px', lineHeight: 1.5 }}>
-                Cuando un cliente escanee el QR del mostrador con la app móvil de fidely CLUB, escucharás una alerta sonora y verás aquí su solicitud de sello.
-              </p>
-              <button
-                type="button"
-                onClick={() => setActiveTab('QR_DISPLAY')}
-                className="btn btn-primary"
-                style={{ padding: '10px 20px', fontSize: '0.84rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-              >
-                <QrCode size={16} />
-                <span>Mostrar Código QR a los Clientes</span>
-              </button>
-            </div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-              <div style={{ fontSize: '0.88rem', fontWeight: 800, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <span style={{
-                  background: 'var(--c-primary)',
-                  color: '#FFFFFF',
-                  borderRadius: '12px',
-                  padding: '2px 8px',
-                  fontSize: '0.78rem'
+              {/* COMUNICADO OFICIAL DE ADMINISTRACIÓN (DESKTOP / WEB POS) */}
+              {activeAdminAlert && (
+                <div style={{
+                  background: 'linear-gradient(135deg, rgba(112, 9, 43, 0.08) 0%, rgba(184, 93, 67, 0.12) 100%)',
+                  border: '1.5px solid var(--c-primary, #70092B)',
+                  borderRadius: '16px',
+                  padding: '16px 20px',
+                  marginBottom: '20px',
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  justifyContent: 'space-between',
+                  gap: '14px',
+                  boxShadow: '0 4px 16px rgba(112, 9, 43, 0.08)',
+                  animation: 'posFadeInBackdrop 0.25s ease-out'
                 }}>
-                  {pendingRedemptionsForStore.length}
-                </span>
-                <span>Solicitud(es) esperando tu validación:</span>
-              </div>
-
-              {pendingRedemptionsForStore.map(req => {
-                const reqClient = clients.find(c => 
-                  c.id === req.clientId || 
-                  (c.cedula && req.clientDocId && String(c.cedula).trim() === String(req.clientDocId).trim())
-                );
-                const clientCard = (reqClient?.loyaltyCards || []).find(c => isMatchStore(c.storeId, safeStore.id, c.storeName, safeStore.name));
-                const currentStamps = clientCard ? Number(clientCard.currentStamps || 0) : Number(req.currentStamps || 0);
-                const targetStamps = clientCard ? Number(clientCard.stampsTarget || safeStore.stampsTarget || 6) : Number(req.stampsTarget || safeStore.stampsTarget || 6);
-                const isRewardClaim = req.type === 'STAMP_REWARD_CLAIM' || 
-                  req.isRewardClaim === true || 
-                  req.claimType === 'REWARD' ||
-                  (Boolean(req.rewardTitle) && !req.rewardTitle.includes('+1 Sello') && req.isStampRequest !== true && req.type !== 'STAMP_REQUEST');
-                const isStamp = !isRewardClaim && (req.type === 'STAMP_REQUEST' || req.isStampRequest === true || req.rewardTitle?.includes('+1 Sello'));
-
-                return (
-                  <div
-                    key={req.id}
-                    className="glass-panel"
-                    style={{
-                      padding: '18px 20px',
-                      borderLeft: isRewardClaim ? '5px solid #16A34A' : '5px solid var(--c-primary)',
+                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', minWidth: 0, flex: 1 }}>
+                    <div style={{
+                      width: '38px',
+                      height: '38px',
+                      borderRadius: '10px',
+                      background: 'var(--c-primary, #70092B)',
+                      color: '#FFFFFF',
                       display: 'flex',
-                      justifyContent: 'space-between',
                       alignItems: 'center',
-                      flexWrap: 'wrap',
-                      gap: '16px',
-                      background: isRewardClaim ? '#F0FDF4' : '#FFFFFF',
-                      boxShadow: '0 4px 14px rgba(0,0,0,0.04)'
+                      justifyContent: 'center',
+                      flexShrink: 0
+                    }}>
+                      <Megaphone size={20} />
+                    </div>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                        <span style={{
+                          fontSize: '0.68rem',
+                          fontWeight: 800,
+                          textTransform: 'uppercase',
+                          letterSpacing: '0.5px',
+                          color: 'var(--c-primary, #70092B)',
+                          background: '#FFFFFF',
+                          padding: '2px 8px',
+                          borderRadius: '9999px',
+                          border: '1px solid var(--c-primary)'
+                        }}>
+                          📢 Comunicado Oficial de Administración
+                        </span>
+                        <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                          {new Date(activeAdminAlert.sentAt || Date.now()).toLocaleString('es-VE')}
+                        </span>
+                      </div>
+                      <h4 style={{ margin: '6px 0 2px', fontSize: '1.05rem', fontWeight: 800, color: 'var(--text-main)' }}>
+                        {activeAdminAlert.title}
+                      </h4>
+                      <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--text-main)', lineHeight: 1.45 }}>
+                        {activeAdminAlert.body}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleDismissAdminAlert(activeAdminAlert.id)}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      cursor: 'pointer',
+                      color: 'var(--text-muted)',
+                      padding: '4px',
+                      borderRadius: '6px'
                     }}
+                    title="Cerrar comunicado"
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '14px', minWidth: '240px', flex: 1 }}>
+                    <X size={18} />
+                  </button>
+                </div>
+              )}
+
+              {/* CHECKLIST DE PRIMEROS PASOS DEL COMERCIO (ONBOARDING INTERACTIVO) */}
+              {showSetupChecklist && !isSubscriptionBlocked && activeTab !== 'MEMBERSHIP' && (
+                <div style={{
+                  background: '#FFFFFF',
+                  border: '1.5px solid #EAE3D9',
+                  borderRadius: '18px',
+                  padding: '16px 20px',
+                  marginBottom: '20px',
+                  boxShadow: '0 4px 18px rgba(0,0,0,0.04)',
+                  position: 'relative'
+                }}>
+                  {/* Header con Barra de Progreso y Acciones */}
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap', marginBottom: '12px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                       <div style={{
-                        width: '48px',
-                        height: '48px',
-                        borderRadius: '50%',
-                        background: isRewardClaim 
-                          ? 'linear-gradient(135deg, #16A34A 0%, #15803D 100%)' 
-                          : 'linear-gradient(135deg, var(--c-primary) 0%, #DE8B76 100%)',
+                        width: '38px',
+                        height: '38px',
+                        borderRadius: '10px',
+                        background: completedStepsCount === 3 ? 'linear-gradient(135deg, #10B981 0%, #059669 100%)' : 'linear-gradient(135deg, var(--c-primary) 0%, #70092B 100%)',
                         color: '#FFFFFF',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
                         fontWeight: 900,
-                        fontSize: isRewardClaim ? '1.4rem' : '1.05rem',
+                        fontSize: '1.1rem',
                         flexShrink: 0
                       }}>
-                        {isRewardClaim ? '🎁' : (req.clientName?.slice(0, 2).toUpperCase() || 'CL')}
+                        {completedStepsCount === 3 ? '🎉' : '🚀'}
                       </div>
-
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                          <strong style={{ fontSize: '1rem', color: 'var(--text-main)' }}>{req.clientName}</strong>
-                          {req.clientDocId && (
-                            <span className="badge badge-accent" style={{ fontSize: '0.72rem' }}>
-                              Doc: {req.clientDocId}
-                            </span>
-                          )}
-                          {isRewardClaim && (
-                            <span style={{ fontSize: '0.7rem', background: '#DCFCE7', color: '#166534', fontWeight: 800, padding: '2px 8px', borderRadius: '10px', border: '1px solid #86EFAC' }}>
-                              CANJE DE PREMIO
-                            </span>
-                          )}
-                          <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>
-                            {req.dateGenerated || req.date || 'Hoy'}
+                      <div>
+                        <div style={{ fontSize: '0.92rem', fontWeight: 900, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <span>Primeros Pasos de tu Tienda</span>
+                          <span style={{
+                            fontSize: '0.68rem',
+                            fontWeight: 800,
+                            background: completedStepsCount === 3 ? '#DCFCE7' : 'rgba(222, 139, 118, 0.14)',
+                            color: completedStepsCount === 3 ? '#166534' : 'var(--c-primary)',
+                            padding: '2px 8px',
+                            borderRadius: '9999px',
+                            border: `1px solid ${completedStepsCount === 3 ? '#86EFAC' : 'rgba(222, 139, 118, 0.3)'}`
+                          }}>
+                            {completedStepsCount} de 3 completados
                           </span>
                         </div>
+                        <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginTop: '2px' }}>
+                          {storeSubDetails.isInTrial
+                            ? `🎁 Tienes ${storeSubDetails.trialDaysRemaining} días de prueba gratuita activa (hasta el ${storeSubDetails.trialEndsAt ? storeSubDetails.trialEndsAt.toLocaleDateString('es-VE') : 'activo'}). Sigue estos 3 pasos para activar a tus clientes:`
+                            : 'Sigue estos 3 pasos esenciales para activar la fidelización en tu mostrador:'}
+                        </div>
+                      </div>
+                    </div>
 
-                        {isRewardClaim ? (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <button
+                        type="button"
+                        onClick={() => setShowStoreOnboarding(true)}
+                        style={{
+                          padding: '5px 10px',
+                          fontSize: '0.72rem',
+                          fontWeight: 700,
+                          background: '#F8FAFC',
+                          border: '1px solid #EAE3D9',
+                          borderRadius: '8px',
+                          color: 'var(--text-main)',
+                          cursor: 'pointer',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '4px'
+                        }}
+                        title="Ver guía interactiva de bienvenida"
+                      >
+                        <span>✨ Ver Guía</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowSetupChecklist(false);
+                          try {
+                            localStorage.setItem(`fidely_hide_setup_checklist_${currentStoreObj?.id}`, 'true');
+                          } catch (e) { }
+                        }}
+                        style={{
+                          background: 'none',
+                          border: 'none',
+                          color: 'var(--text-muted)',
+                          cursor: 'pointer',
+                          fontSize: '0.82rem',
+                          padding: '4px 8px',
+                          borderRadius: '6px'
+                        }}
+                        title="Ocultar checklist de primeros pasos"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Barra de progreso visual */}
+                  <div style={{ height: '6px', background: '#F1F5F9', borderRadius: '9999px', overflow: 'hidden', marginBottom: '14px' }}>
+                    <div style={{
+                      height: '100%',
+                      width: `${(completedStepsCount / 3) * 100}%`,
+                      background: completedStepsCount === 3
+                        ? 'linear-gradient(90deg, #10B981 0%, #059669 100%)'
+                        : 'linear-gradient(90deg, var(--c-primary) 0%, #70092B 100%)',
+                      transition: 'width 0.4s ease'
+                    }} />
+                  </div>
+
+                  {/* 3 Pasos en Grid */}
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '10px' }}>
+
+                    {/* Paso 1: Configurar Tarjeta */}
+                    <div style={{
+                      background: isCardConfigured ? '#F0FDF4' : '#F8FAFC',
+                      border: `1.5px solid ${isCardConfigured ? '#BBF7D0' : '#EAE3D9'}`,
+                      borderRadius: '12px',
+                      padding: '12px 14px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      justifyContent: 'space-between',
+                      gap: '8px'
+                    }}>
+                      <div>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '3px' }}>
+                          <span style={{ fontSize: '0.68rem', fontWeight: 800, color: isCardConfigured ? '#166534' : 'var(--text-muted)' }}>
+                            PASO 1
+                          </span>
+                          {isCardConfigured ? (
+                            <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#166534' }}>
+                              ✓ Listo
+                            </span>
+                          ) : (
+                            <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#D97706' }}>
+                              Pendiente
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: '0.82rem', fontWeight: 800, color: 'var(--text-main)', lineHeight: 1.25 }}>
+                          Personaliza tu Tarjeta
+                        </div>
+                        <div style={{ fontSize: '0.70rem', color: 'var(--text-muted)', marginTop: '2px' }}>
+                          Colores de marca, ícono del sello y meta de visitas.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowStoreProfileModal(true)}
+                        style={{
+                          width: '100%',
+                          padding: '6px 10px',
+                          fontSize: '0.72rem',
+                          fontWeight: 800,
+                          borderRadius: '8px',
+                          border: 'none',
+                          background: isCardConfigured ? '#DCFCE7' : 'var(--c-primary)',
+                          color: isCardConfigured ? '#166534' : '#FFFFFF',
+                          cursor: 'pointer'
+                        }}
+                      >
+                        {isCardConfigured ? 'Editar Tarjeta' : '🎨 Diseñar Tarjeta Ahora'}
+                      </button>
+                    </div>
+
+                    {/* Paso 2: Imprimir QR */}
+                    <div style={{
+                      background: hasDownloadedQr ? '#F0FDF4' : '#F8FAFC',
+                      border: `1.5px solid ${hasDownloadedQr ? '#BBF7D0' : '#EAE3D9'}`,
+                      borderRadius: '12px',
+                      padding: '12px 14px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      justifyContent: 'space-between',
+                      gap: '8px'
+                    }}>
+                      <div>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '3px' }}>
+                          <span style={{ fontSize: '0.68rem', fontWeight: 800, color: hasDownloadedQr ? '#166534' : 'var(--text-muted)' }}>
+                            PASO 2
+                          </span>
+                          {hasDownloadedQr ? (
+                            <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#166534' }}>
+                              ✓ Listo
+                            </span>
+                          ) : (
+                            <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#D97706' }}>
+                              Pendiente
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: '0.82rem', fontWeight: 800, color: 'var(--text-main)', lineHeight: 1.25 }}>
+                          Código QR de Mostrador
+                        </div>
+                        <div style={{ fontSize: '0.70rem', color: 'var(--text-muted)', marginTop: '2px' }}>
+                          Exhibe tu QR para que los clientes lo escaneen al pagar.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveTab('QR_DISPLAY');
+                          setHasDownloadedQr(true);
+                          try {
+                            localStorage.setItem(`fidely_qr_printed_${currentStoreObj?.id}`, 'true');
+                          } catch (e) { }
+                        }}
+                        style={{
+                          width: '100%',
+                          padding: '6px 10px',
+                          fontSize: '0.72rem',
+                          fontWeight: 800,
+                          borderRadius: '8px',
+                          border: 'none',
+                          background: hasDownloadedQr ? '#DCFCE7' : '#0F766E',
+                          color: hasDownloadedQr ? '#166534' : '#FFFFFF',
+                          cursor: 'pointer'
+                        }}
+                      >
+                        {hasDownloadedQr ? 'Ver QR Mostrador' : '🖨️ Ver / Imprimir Cartel'}
+                      </button>
+                    </div>
+
+                    {/* Paso 3: Primera Venta */}
+                    <div style={{
+                      background: (purchases || []).some(p => p.storeId === currentStoreObj?.id) ? '#F0FDF4' : '#F8FAFC',
+                      border: `1.5px solid ${(purchases || []).some(p => p.storeId === currentStoreObj?.id) ? '#BBF7D0' : '#EAE3D9'}`,
+                      borderRadius: '12px',
+                      padding: '12px 14px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      justifyContent: 'space-between',
+                      gap: '8px'
+                    }}>
+                      <div>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '3px' }}>
+                          <span style={{ fontSize: '0.68rem', fontWeight: 800, color: (purchases || []).some(p => p.storeId === currentStoreObj?.id) ? '#166534' : 'var(--text-muted)' }}>
+                            PASO 3
+                          </span>
+                          {(purchases || []).some(p => p.storeId === currentStoreObj?.id) ? (
+                            <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#166534' }}>
+                              ✓ Listo
+                            </span>
+                          ) : (
+                            <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#D97706' }}>
+                              Pendiente
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: '0.82rem', fontWeight: 800, color: 'var(--text-main)', lineHeight: 1.25 }}>
+                          Emite tu Primer Sello
+                        </div>
+                        <div style={{ fontSize: '0.70rem', color: 'var(--text-muted)', marginTop: '2px' }}>
+                          Haz una prueba cobrando o registrando a un cliente en caja.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('REGISTER_SALE')}
+                        style={{
+                          width: '100%',
+                          padding: '6px 10px',
+                          fontSize: '0.72rem',
+                          fontWeight: 800,
+                          borderRadius: '8px',
+                          border: 'none',
+                          background: (purchases || []).some(p => p.storeId === currentStoreObj?.id) ? '#DCFCE7' : '#70092B',
+                          color: (purchases || []).some(p => p.storeId === currentStoreObj?.id) ? '#166534' : '#FFFFFF',
+                          cursor: 'pointer'
+                        }}
+                      >
+                        {(purchases || []).some(p => p.storeId === currentStoreObj?.id) ? 'Ir a Caja POS' : '⚡ Probar Venta en Caja'}
+                      </button>
+                    </div>
+
+                  </div>
+                </div>
+              )}
+
+              {/* Barra Rápida de Módulos (Solo móvil/tablet; en desktop ya está la sidebar) */}
+              <div className="quick-actions-bar pos-quick-actions-mobile-only">
+                <button
+                  type="button"
+                  className={`quick-action-chip chip-vino ${activeTab === 'CARD_SETUP' ? 'is-active' : ''}`}
+                  onClick={() => setActiveTab('CARD_SETUP')}
+                >
+                  <Palette size={15} />
+                  <span>Tarjeta & Sellos</span>
+                </button>
+                <button
+                  type="button"
+                  className={`quick-action-chip chip-gold ${activeTab === 'REGISTER_SALE' ? 'is-active' : ''}`}
+                  onClick={() => setActiveTab('REGISTER_SALE')}
+                >
+                  <Receipt size={15} />
+                  <span>Registrar Venta</span>
+                </button>
+                <button
+                  type="button"
+                  className={`quick-action-chip chip-green ${activeTab === 'PENDING_REQUESTS' ? 'is-active' : ''}`}
+                  onClick={() => setActiveTab('PENDING_REQUESTS')}
+                >
+                  <Clock size={15} />
+                  <span>Solicitudes QR {pendingRedemptionsForStore.length > 0 ? `(${pendingRedemptionsForStore.length})` : ''}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`quick-action-chip chip-blue ${activeTab === 'PROMOTIONS' ? 'is-active' : ''}`}
+                  onClick={() => setActiveTab('PROMOTIONS')}
+                >
+                  <Megaphone size={15} />
+                  <span>Promos Push</span>
+                </button>
+                <button
+                  type="button"
+                  className={`quick-action-chip chip-vino ${activeTab === 'AI_STRATEGIST' ? 'is-active' : ''}`}
+                  onClick={() => setActiveTab('AI_STRATEGIST')}
+                >
+                  <Sparkles size={15} />
+                  <span>Agente ARP</span>
+                </button>
+                <button
+                  type="button"
+                  className={`quick-action-chip chip-gold ${activeTab === 'SHIFT_SUMMARY' ? 'is-active' : ''}`}
+                  onClick={() => setActiveTab('SHIFT_SUMMARY')}
+                >
+                  <BarChart3 size={15} />
+                  <span>Cuadre</span>
+                </button>
+              </div>
+
+              {/* Banner Amigable de Membresía Requerida (Modo No Invasivo) */}
+              {isSubscriptionBlocked && activeTab !== 'MEMBERSHIP' && (
+                <div style={{
+                  background: 'linear-gradient(135deg, #FFFBEB 0%, #FEF3C7 100%)',
+                  border: '1.5px solid #FCD34D',
+                  borderRadius: '16px',
+                  padding: '16px 20px',
+                  marginBottom: '20px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '14px',
+                  flexWrap: 'wrap',
+                  boxShadow: '0 4px 14px rgba(217, 119, 6, 0.08)'
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: '240px', flex: 1 }}>
+                    <div style={{
+                      width: '42px',
+                      height: '42px',
+                      borderRadius: '12px',
+                      background: 'linear-gradient(135deg, #D97706 0%, #B45309 100%)',
+                      color: '#FFFFFF',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0,
+                      boxShadow: '0 3px 8px rgba(180, 83, 9, 0.25)'
+                    }}>
+                      <CreditCard size={22} />
+                    </div>
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '2px', flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: '0.88rem', fontWeight: 900, color: '#92400E' }}>
+                          Modo Demostración & Visualización
+                        </span>
+                        <span style={{
+                          fontSize: '0.68rem',
+                          fontWeight: 800,
+                          background: '#FEE2E2',
+                          color: '#991B1B',
+                          padding: '2px 8px',
+                          borderRadius: '999px',
+                          textTransform: 'uppercase'
+                        }}>
+                          Membresía Requerida
+                        </span>
+                      </div>
+                      <p style={{ fontSize: '0.80rem', color: '#B45309', margin: 0, lineHeight: 1.4 }}>
+                        Puedes explorar todas las secciones del panel. Para disfrutar de todas las funciones operativas de <strong>fidely PRO</strong> (emitir sellos, canjear premios de clientes y facturar en caja), adquiere tu membresía de <strong>$5 USD/mes</strong> a tasa oficial BCV.
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('MEMBERSHIP')}
+                    style={{
+                      padding: '10px 18px',
+                      borderRadius: '12px',
+                      background: 'linear-gradient(135deg, #70092B 0%, #8E153D 100%)',
+                      color: '#FFFFFF',
+                      border: 'none',
+                      fontWeight: 900,
+                      fontSize: '0.82rem',
+                      cursor: 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      boxShadow: '0 4px 12px rgba(112, 9, 43, 0.28)',
+                      whiteSpace: 'nowrap'
+                    }}
+                  >
+                    <CreditCard size={16} />
+                    <span>Activar Membresía</span>
+                    <span>➔</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Banner de Advertencia Obligatoria: Completar Datos Básicos y Logo del Comercio */}
+              {(!currentStoreObj?.phone?.trim() || !currentStoreObj?.logo?.trim()) && (
+                <div style={{
+                  background: 'linear-gradient(135deg, #FFF1F2 0%, #FFE4E6 100%)',
+                  border: '2px solid #E11D48',
+                  borderRadius: 'var(--radius-md)',
+                  padding: '12px 18px',
+                  marginBottom: '18px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '12px',
+                  boxShadow: '0 4px 14px rgba(225, 29, 72, 0.15)',
+                  position: 'relative',
+                  zIndex: 10
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                    <div style={{
+                      width: '38px',
+                      height: '38px',
+                      borderRadius: '50%',
+                      background: '#E11D48',
+                      color: '#FFFFFF',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      fontWeight: 900,
+                      fontSize: '1.1rem',
+                      flexShrink: 0
+                    }}>
+                      ⚠️
+                    </div>
+                    <div>
+                      <div style={{ fontWeight: 800, fontSize: '0.94rem', color: '#9F1239' }}>
+                        Datos Obligatorios del Comercio Pendientes
+                      </div>
+                      <div style={{ fontSize: '0.80rem', color: '#881337', marginTop: '2px' }}>
+                        {!currentStoreObj?.phone?.trim() && !currentStoreObj?.logo?.trim()
+                          ? 'Es obligatorio registrar el Teléfono de Contacto y subir el Logo Oficial de tu comercio para operar.'
+                          : !currentStoreObj?.phone?.trim()
+                            ? 'Es obligatorio registrar el Teléfono de Contacto de tu comercio.'
+                            : 'Es obligatorio subir el Logo Oficial de tu comercio.'}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowStoreProfileModal(true)}
+                    className="btn"
+                    style={{
+                      background: '#E11D48',
+                      color: '#FFFFFF',
+                      border: 'none',
+                      padding: '9px 18px',
+                      borderRadius: '10px',
+                      fontSize: '0.82rem',
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                      boxShadow: '0 2px 8px rgba(225, 29, 72, 0.3)'
+                    }}
+                  >
+                    Completar Perfil y Logo Ahora →
+                  </button>
+                </div>
+              )}
+
+              {/* Real-time Alert Banner for Pending Counter QR Requests (Siempre arriba en posición prioritaria) */}
+              {pendingRedemptionsForStore.length > 0 && (
+                <div style={{
+                  background: 'linear-gradient(135deg, #FFFBEB 0%, #FEF3C7 100%)',
+                  border: '2px solid #F59E0B',
+                  borderRadius: 'var(--radius-md)',
+                  padding: '14px 18px',
+                  marginBottom: '20px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '12px',
+                  boxShadow: '0 6px 20px rgba(245, 158, 11, 0.22)',
+                  position: 'relative',
+                  zIndex: 10
+                }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                      <div style={{
+                        width: '38px',
+                        height: '38px',
+                        borderRadius: '50%',
+                        background: '#F59E0B',
+                        color: '#FFFFFF',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        fontWeight: 800,
+                        flexShrink: 0,
+                        boxShadow: '0 2px 8px rgba(245, 158, 11, 0.35)'
+                      }}>
+                        <Bell size={20} />
+                      </div>
+                      <div>
+                        <div style={{ fontWeight: 800, fontSize: '1rem', color: '#92400E' }}>
+                          🔔 ¡{pendingRedemptionsForStore.length} Solicitud(es) de Sello / Canje Recibida(s) en Mostrador!
+                        </div>
+                        <div style={{ fontSize: '0.78rem', color: '#B45309' }}>
+                          El cliente escaneó el QR en mostrador de {selectedStore.name}. Puedes aprobar su solicitud al instante:
+                        </div>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('PENDING_REQUESTS')}
+                      className="btn btn-outline"
+                      style={{ padding: '6px 14px', fontSize: '0.8rem', background: '#FFFFFF', fontWeight: 700 }}
+                    >
+                      Ver todas ({pendingRedemptionsForStore.length})
+                    </button>
+                  </div>
+
+                  {/* Quick 1-click Approval Box for the first pending request */}
+                  {(() => {
+                    const req = pendingRedemptionsForStore[0];
+                    const reqClient = clients.find(c =>
+                      c.id === req.clientId ||
+                      (c.cedula && req.clientDocId && String(c.cedula).trim() === String(req.clientDocId).trim())
+                    );
+                    const clientCard = (reqClient?.loyaltyCards || []).find(c => isMatchStore(c.storeId, safeStore.id, c.storeName, safeStore.name));
+                    const currentStamps = clientCard ? Number(clientCard.currentStamps || 0) : Number(req.currentStamps || 0);
+                    const targetStamps = clientCard ? Number(clientCard.stampsTarget || safeStore.stampsTarget || 6) : Number(req.stampsTarget || safeStore.stampsTarget || 6);
+                    const isRewardClaim = req.type === 'STAMP_REWARD_CLAIM';
+                    const isStamp = req.type === 'STAMP_REQUEST' || (!req.pointsCost && !isRewardClaim);
+
+                    return (
+                      <div style={{
+                        background: isRewardClaim ? '#F0FDF4' : '#FFFFFF',
+                        borderRadius: '14px',
+                        border: isRewardClaim ? '2px solid #22C55E' : '1.5px solid #FCD34D',
+                        padding: '12px 16px',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: '12px'
+                      }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                          <div style={{
+                            width: '42px',
+                            height: '42px',
+                            borderRadius: '50%',
+                            background: isRewardClaim ? '#16A34A' : 'var(--c-primary)',
+                            color: '#FFF',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            fontWeight: 800,
+                            fontSize: '1.15rem'
+                          }}>
+                            {isRewardClaim ? '🎁' : (req.clientName?.slice(0, 2).toUpperCase() || 'CL')}
+                          </div>
                           <div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.96rem', fontWeight: 900, color: '#15803D' }}>
-                              <span>🎁 Premio a entregar:</span>
-                              <span style={{ color: 'var(--c-primary)', textDecoration: 'underline' }}>{req.rewardTitle}</span>
-                              {req.voucherCode && (
-                                <span className="badge" style={{ fontSize: '0.7rem', background: '#FEF3C7', color: '#92400E' }}>
-                                  {req.voucherCode}
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                              <strong style={{ fontSize: '1rem', color: 'var(--text-main)' }}>{req.clientName}</strong>
+                              <span className="badge badge-accent" style={{ fontSize: '0.72rem' }}>Doc: {req.clientDocId}</span>
+                              {isRewardClaim && (
+                                <span style={{ fontSize: '0.72rem', background: '#DCFCE7', color: '#166534', fontWeight: 800, padding: '2px 8px', borderRadius: '10px' }}>
+                                  CANJE DE PREMIO
                                 </span>
                               )}
                             </div>
-                            <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '3px' }}>
-                              Costo: <strong>{req.stampsCost || targetStamps} sellos</strong> • Estado del socio en tu tienda: <strong>{currentStamps} sellos acumulados</strong>
-                              <span style={{ color: '#15803D', fontWeight: 800, marginLeft: '6px' }}>
-                                ✓ Al aprobar, entrégale el premio físico y se descontarán sus sellos.
+                            {isRewardClaim ? (
+                              <div style={{ fontSize: '0.88rem', color: '#15803D', fontWeight: 800, marginTop: '2px' }}>
+                                🎁 Premio a entregar: <strong>{req.rewardTitle}</strong> • <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>Requiere {req.stampsCost || targetStamps} sellos (Tiene {currentStamps})</span>
+                              </div>
+                            ) : isStamp ? (
+                              <div style={{ fontSize: '0.86rem', color: '#15803D', fontWeight: 800, marginTop: '2px' }}>
+                                📍 Solicitud: +1 Sello Digital • <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>Tiene {currentStamps} de {targetStamps} sellos</span>
+                              </div>
+                            ) : (
+                              <div style={{ fontSize: '0.86rem', color: 'var(--c-primary)', fontWeight: 800, marginTop: '2px' }}>
+                                🎁 Canje: {req.rewardTitle}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isRewardClaim) {
+                                handleRejectStampRewardClaim(req);
+                              } else if (isStamp) {
+                                handleRejectStampRequest(req);
+                              } else {
+                                setSelectedPendingRedemption(req);
+                                setShowRejectForm(true);
+                              }
+                            }}
+                            className="btn btn-outline"
+                            style={{ padding: '8px 14px', fontSize: '0.78rem', color: 'var(--c-rose)', borderColor: '#FECDD3' }}
+                          >
+                            Rechazar
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isRewardClaim) {
+                                handleApproveStampRewardClaim(req);
+                              } else if (isStamp) {
+                                handleApproveStampRequest(req);
+                              } else {
+                                handleApprovePendingRedemption(req);
+                              }
+                            }}
+                            className="btn btn-accent"
+                            style={{
+                              padding: '10px 20px',
+                              fontSize: '0.9rem',
+                              fontWeight: 800,
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '6px',
+                              background: isRewardClaim ? '#16A34A' : undefined,
+                              borderColor: isRewardClaim ? '#15803D' : undefined,
+                              boxShadow: '0 2px 8px rgba(0,0,0,0.1)'
+                            }}
+                          >
+                            <CheckCircle2 size={18} />
+                            <span>{isRewardClaim ? '🎁 Entregar Premio' : isStamp ? '✓ Aprobar Sello (+1)' : '✓ Aprobar Canje'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
+
+              {/* MODULE 0: ESTUDIO EXCLUSIVO DE TARJETA DIGITAL DE FIDELIDAD */}
+              {activeTab === 'CARD_SETUP' && (() => {
+                const targetStamps = Math.min(MAX_STAMPS_PER_CARD, Math.max(3, Number(currentStoreObj.stampsTarget) || 6));
+                const gridCols = targetStamps <= 6 ? 3 : targetStamps <= 8 ? 4 : targetStamps <= 10 ? 5 : 4;
+                const sampleStamped = Math.min(WELCOME_GIFT_STAMPS, targetStamps);
+
+                return (
+                <div className="pos-card-setup-container" style={{ display: 'flex', flexDirection: 'column', gap: '20px', maxWidth: '1120px', margin: '0 auto', width: '100%' }}>
+
+                  {/* 1. Hero Banner Vinotinto unificado */}
+                  <div className="hero-banner" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '16px' }}>
+                    <div style={{ maxWidth: '640px' }}>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '3px 10px', borderRadius: '999px', background: 'rgba(255,255,255,0.16)', fontSize: '0.7rem', fontWeight: 800, letterSpacing: '0.05em', textTransform: 'uppercase', marginBottom: '8px' }}>
+                        <Palette size={12} color="#F5B700" />
+                        <span>Estudio de Fidelización • {currentStoreObj.name}</span>
+                      </div>
+                      <h2 style={{ fontSize: '1.35rem', fontWeight: 900, color: '#FFFFFF', margin: '0 0 4px', lineHeight: 1.2 }}>
+                        Diseño de tu Tarjeta Digital
+                      </h2>
+                      <p style={{ fontSize: '0.84rem', color: 'rgba(255,255,255,0.86)', margin: 0, lineHeight: 1.45 }}>
+                        Personaliza colores, ícono del sello, meta (máx. {MAX_STAMPS_PER_CARD}) y premio. Tus clientes reciben siempre {WELCOME_GIFT_STAMPS} sellos de regalo al activarla.
+                      </p>
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        onClick={() => setShowStoreOnboarding(true)}
+                        className="btn btn-secondary btn-sm"
+                        style={{ background: '#FFFFFF', color: '#2A0814' }}
+                        title="Ver o repetir el tour guiado interactivo"
+                      >
+                        <Sparkles size={15} color="#70092B" />
+                        <span>Tour Guiado</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowStoreProfileModal(true)}
+                        className="btn btn-sm"
+                        style={{ background: '#F5B700', color: '#2A0814', fontWeight: 800, border: 'none' }}
+                        title="Abrir el panel para personalizar colores, sellos y premio"
+                      >
+                        <Palette size={15} color="#2A0814" />
+                        <span>Configurar Tarjeta</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 2. Grid Principal: Vista Previa Realista + Resumen */}
+                  <div className="pos-card-setup-grid" style={{ alignItems: 'start' }}>
+
+                    {/* Columna Izquierda: Vista Previa Real de la Tarjeta Digital */}
+                    <div className="glass-panel pos-card-setup-preview" style={{ padding: '20px', background: '#FFFFFF', borderRadius: '20px', minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '14px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
+                          <Eye size={16} color="#70092B" />
+                          <span style={{ fontSize: '0.84rem', fontWeight: 800, color: 'var(--text-main)' }}>
+                            Vista Previa en Vivo
+                          </span>
+                        </div>
+                        <span style={{ fontSize: '0.7rem', background: '#DCFCE7', color: '#15803D', fontWeight: 800, padding: '3px 9px', borderRadius: '999px' }}>
+                          Formato Móvil
+                        </span>
+                      </div>
+
+                      {/* Tarjeta Wallet Realista */}
+                      <div style={{
+                        maxWidth: '370px',
+                        margin: '0 auto',
+                        background: (currentStoreObj.cardGradient && isCardConfigured)
+                          ? currentStoreObj.cardGradient
+                          : (currentStoreObj.cardColor && isCardConfigured
+                            ? `linear-gradient(145deg, ${currentStoreObj.cardColor} 0%, #14050B 100%)`
+                            : 'linear-gradient(145deg, #70092B 0%, #3B0416 100%)'),
+                        color: '#FFFFFF',
+                        borderRadius: '20px',
+                        padding: '20px 18px 16px',
+                        boxShadow: '0 16px 36px -10px rgba(42, 8, 20, 0.45)',
+                        position: 'relative',
+                        overflow: 'hidden',
+                        border: '1px solid rgba(255, 255, 255, 0.16)'
+                      }}>
+                        {/* Brillo sutil */}
+                        <div style={{
+                          position: 'absolute',
+                          top: '-45px',
+                          right: '-45px',
+                          width: '150px',
+                          height: '150px',
+                          borderRadius: '50%',
+                          background: 'radial-gradient(circle, rgba(245, 183, 0, 0.18) 0%, transparent 70%)',
+                          pointerEvents: 'none'
+                        }} />
+
+                        {/* Header de Tarjeta */}
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', marginBottom: '14px', position: 'relative', zIndex: 1 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+                            <div style={{
+                              width: '40px',
+                              height: '40px',
+                              borderRadius: '11px',
+                              background: '#FFFFFF',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              overflow: 'hidden',
+                              flexShrink: 0,
+                              boxShadow: '0 4px 10px rgba(0,0,0,0.22)'
+                            }}>
+                              {currentStoreObj.logo ? (
+                                <img src={currentStoreObj.logo} alt={currentStoreObj.name} style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
+                              ) : (
+                                <StoreLogoBadge store={currentStoreObj} size={34} />
+                              )}
+                            </div>
+                            <div style={{ minWidth: 0 }}>
+                              <h4 style={{ margin: 0, fontSize: '0.98rem', fontWeight: 900, color: '#FFFFFF', lineHeight: 1.15, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                {currentStoreObj.name}
+                              </h4>
+                              <span style={{ fontSize: '0.7rem', color: 'rgba(255,255,255,0.78)', fontWeight: 600 }}>
+                                {currentStoreObj.category || 'Comercio Aliado'}
                               </span>
                             </div>
                           </div>
-                        ) : isStamp ? (
-                          <div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.86rem', fontWeight: 800, color: '#15803D' }}>
-                              <span>📍 Solicitud de Sello Digital (+1 Sello)</span>
-                            </div>
-                            <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-                              Estado actual en tu tienda: <strong>{currentStamps} de {targetStamps} sellos</strong>
-                              {currentStamps + 1 >= targetStamps ? (
-                                <span style={{ color: '#B45309', fontWeight: 800, marginLeft: '6px' }}>
-                                  🎉 ¡Al aprobar completará su tarjeta!
-                                </span>
-                              ) : null}
-                            </div>
-                            {/* Stamp visual dots */}
-                            <div style={{ display: 'flex', gap: '5px', marginTop: '6px' }}>
-                              {Array.from({ length: targetStamps }).map((_, sIdx) => {
-                                const isFilled = sIdx < currentStamps;
-                                const isNext = sIdx === currentStamps;
+
+                          <span style={{
+                            fontSize: '0.6rem',
+                            fontWeight: 800,
+                            color: '#F5B700',
+                            background: 'rgba(0,0,0,0.28)',
+                            border: '1px solid rgba(245, 183, 0, 0.35)',
+                            padding: '3px 8px',
+                            borderRadius: '999px',
+                            letterSpacing: '0.06em',
+                            textTransform: 'uppercase',
+                            flexShrink: 0
+                          }}>
+                            CARTILLA
+                          </span>
+                        </div>
+
+                        {/* Barra de progreso */}
+                        <div style={{ marginBottom: '12px', position: 'relative', zIndex: 1 }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.7rem', marginBottom: '5px' }}>
+                            <span style={{ fontWeight: 700, color: 'rgba(255,255,255,0.9)' }}>
+                              {sampleStamped} de {targetStamps} sellos
+                            </span>
+                            <span style={{ fontWeight: 800, color: '#F5B700' }}>
+                              +{WELCOME_GIFT_STAMPS} de regalo
+                            </span>
+                          </div>
+                          <div style={{ width: '100%', height: '5px', borderRadius: '99px', background: 'rgba(255,255,255,0.16)', overflow: 'hidden' }}>
+                            <div style={{ width: `${Math.round((sampleStamped / targetStamps) * 100)}%`, height: '100%', borderRadius: '99px', background: '#F5B700' }} />
+                          </div>
+                        </div>
+
+                        {/* Rejilla simétrica de sellos */}
+                        <div style={{
+                          background: 'rgba(0, 0, 0, 0.28)',
+                          border: '1px solid rgba(255, 255, 255, 0.1)',
+                          borderRadius: '14px',
+                          padding: '14px 12px',
+                          marginBottom: '12px',
+                          position: 'relative',
+                          zIndex: 1
+                        }}>
+                          <div style={{
+                            display: 'grid',
+                            gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))`,
+                            gap: '10px',
+                            justifyItems: 'center'
+                          }}>
+                            {Array.from({ length: targetStamps }).map((_, idx) => {
+                              const isSampleStamped = idx < sampleStamped;
+                              const isGoalSlot = idx === targetStamps - 1;
+                              return (
+                                <div
+                                  key={idx}
+                                  style={{
+                                    width: '100%',
+                                    maxWidth: '48px',
+                                    aspectRatio: '1/1',
+                                    borderRadius: '50%',
+                                    background: isSampleStamped
+                                      ? 'linear-gradient(135deg, #F5B700 0%, #D97706 100%)'
+                                      : isGoalSlot
+                                        ? 'rgba(245, 183, 0, 0.16)'
+                                        : 'rgba(255, 255, 255, 0.06)',
+                                    border: isSampleStamped
+                                      ? '2px solid #FEF08A'
+                                      : isGoalSlot
+                                        ? '1.5px dashed #F5B700'
+                                        : '1.5px dashed rgba(255, 255, 255, 0.22)',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    boxShadow: isSampleStamped ? '0 0 12px rgba(245, 183, 0, 0.45)' : 'none',
+                                    color: isSampleStamped ? '#2A0814' : '#FFFFFF'
+                                  }}
+                                  title={isGoalSlot ? 'Premio Final' : `Sello #${idx + 1}`}
+                                >
+                                  {isSampleStamped ? (
+                                    renderStampIconHelper(currentStoreObj.stampIcon || currentStoreObj.category, 18, '#2A0814')
+                                  ) : isGoalSlot ? (
+                                    <Gift size={17} color="#F5B700" />
+                                  ) : (
+                                    <span style={{ fontSize: '0.74rem', color: 'rgba(255,255,255,0.45)', fontWeight: 700 }}>{idx + 1}</span>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Footer compacto */}
+                        <div style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '10px',
+                          padding: '9px 12px',
+                          borderRadius: '11px',
+                          background: 'rgba(0, 0, 0, 0.34)',
+                          border: '1px solid rgba(255, 255, 255, 0.08)',
+                          position: 'relative',
+                          zIndex: 1
+                        }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                            <Gift size={15} color="#F5B700" style={{ flexShrink: 0 }} />
+                            <span style={{ fontSize: '0.76rem', fontWeight: 700, color: '#FFFFFF', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                              {currentStoreObj.rewardTitle || 'Premio de Fidelidad'}
+                            </span>
+                          </div>
+                          <span style={{ fontSize: '0.72rem', fontWeight: 800, color: '#F5B700', whiteSpace: 'nowrap', flexShrink: 0 }}>
+                            Mín. ${storeMinPurchase}
+                          </span>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowStoreProfileModal(true)}
+                        className="btn btn-secondary"
+                        style={{ marginTop: '14px', width: '100%' }}
+                      >
+                        <Palette size={15} color="#70092B" />
+                        <span>Personalizar colores, sellos y premio</span>
+                      </button>
+                    </div>
+
+                    {/* Columna Derecha: 4 Tarjetas Pastel + Transición a Caja */}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', minWidth: 0 }}>
+                      <div className="stat-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 210px), 1fr))' }}>
+                        <div className="stat stat-vino">
+                          <div className="stat-top">
+                            <span className="stat-label">1. Identidad de Marca</span>
+                            <div className="stat-icon"><Palette size={15} /></div>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: '4px 0' }}>
+                            <span style={{
+                              width: '18px',
+                              height: '18px',
+                              borderRadius: '50%',
+                              background: isCardConfigured ? (currentStoreObj.cardColor || '#70092B') : '#70092B',
+                              border: '2px solid #FFFFFF',
+                              boxShadow: '0 1px 4px rgba(0,0,0,0.2)',
+                              flexShrink: 0
+                            }} />
+                            <span style={{ fontSize: '0.92rem', fontWeight: 800, color: 'var(--text-main)' }}>
+                              {isCardConfigured ? 'Color personalizado' : 'Vinotinto Fidely'}
+                            </span>
+                          </div>
+                          <span className="stat-hint">Colores y logo en el móvil del cliente</span>
+                        </div>
+
+                        <div className="stat stat-gold">
+                          <div className="stat-top">
+                            <span className="stat-label">2. Meta de Sellos</span>
+                            <div className="stat-icon"><Award size={15} /></div>
+                          </div>
+                          <span className="stat-value" style={{ fontSize: '1.35rem' }}>
+                            {targetStamps} sellos
+                          </span>
+                          <span className="stat-hint">
+                            {getStampIconLabel(currentStoreObj.stampIcon)} • +{WELCOME_GIFT_STAMPS} iniciales gratis
+                          </span>
+                        </div>
+
+                        <div className="stat stat-green">
+                          <div className="stat-top">
+                            <span className="stat-label">3. Premio Oficial</span>
+                            <div className="stat-icon"><Gift size={15} /></div>
+                          </div>
+                          <div style={{ fontSize: '0.92rem', fontWeight: 800, color: '#15803D', lineHeight: 1.25, margin: '4px 0' }}>
+                            {currentStoreObj.rewardTitle || 'Producto o Servicio de Cortesía'}
+                          </div>
+                          <span className="stat-hint">Canje sin costo extra en mostrador</span>
+                        </div>
+
+                        <div className="stat stat-blue">
+                          <div className="stat-top">
+                            <span className="stat-label">4. Consumo Mínimo</span>
+                            <div className="stat-icon"><DollarSign size={15} /></div>
+                          </div>
+                          <span className="stat-value" style={{ fontSize: '1.35rem' }}>
+                            ${storeMinPurchase} USD
+                          </span>
+                          <span className="stat-hint">Por cada sello acreditado (Tasa BCV)</span>
+                        </div>
+                      </div>
+
+                      {/* Tarjeta de Transición a Facturación */}
+                      <div className="glass-panel" style={{
+                        background: '#FFFFFF',
+                        padding: '18px 20px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: '14px'
+                      }}>
+                        <div style={{ flex: 1, minWidth: '220px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '7px', marginBottom: '3px' }}>
+                            <Receipt size={16} color="#70092B" />
+                            <h4 style={{ margin: 0, fontSize: '0.95rem', fontWeight: 800, color: 'var(--text-main)' }}>
+                              ¿Listo para cobrar y sellar?
+                            </h4>
+                          </div>
+                          <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: 0, lineHeight: 1.4 }}>
+                            Ve a facturación en caja para buscar clientes, registrar ventas y estampar sellos al instante.
+                          </p>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('REGISTER_SALE')}
+                          className="btn btn-primary btn-sm"
+                        >
+                          <Receipt size={15} />
+                          <span>Ir a Facturación en Caja</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                );
+              })()}
+
+              {/* MODULE 1: SELLAR CLIENTES / TERMINAL DE FIDELIDAD */}
+              {activeTab === 'REGISTER_SALE' && (
+                <div className="pos-checkout-grid">
+                  {/* Left Column: Client Identification & Commercial Rules */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+
+                    {/* Section: Client Identification */}
+                    <div className="glass-panel" style={{ padding: '20px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
+                        <h3 style={{ fontSize: '1.02rem', fontWeight: 800, margin: 0 }}>1. Cliente</h3>
+                        <button
+                          type="button"
+                          onClick={() => setShowPosCameraScanner(true)}
+                          className="btn btn-secondary btn-sm"
+                          title="Escanear tarjeta o QR del cliente"
+                        >
+                          <Camera size={14} color="#70092B" />
+                          <span>Escanear QR</span>
+                        </button>
+                      </div>
+
+                      {/* Quick search input */}
+                      <div style={{ position: 'relative', marginBottom: '10px' }}>
+                        <Search size={16} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dim)' }} />
+                        <input
+                          type="text"
+                          className="form-input"
+                          placeholder="Escribe Cédula (Ej. 12345678), Teléfono o Nombre..."
+                          value={searchQuery}
+                          onChange={(e) => setSearchQuery(e.target.value)}
+                          style={{ paddingLeft: '36px' }}
+                        />
+                        {searchQuery && (
+                          <button
+                            onClick={() => setSearchQuery('')}
+                            style={{
+                              position: 'absolute',
+                              right: '10px',
+                              top: '50%',
+                              transform: 'translateY(-50%)',
+                              background: 'none',
+                              border: 'none',
+                              color: 'var(--text-muted)',
+                              cursor: 'pointer'
+                            }}
+                          >
+                            <X size={15} />
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Search results */}
+                      {searchQuery.trim() !== '' && filteredClients.length > 0 && (
+                        <div style={{
+                          background: '#FFFFFF',
+                          border: '1.5px solid var(--border-subtle)',
+                          borderRadius: 'var(--radius-md)',
+                          maxHeight: '220px',
+                          overflowY: 'auto',
+                          marginBottom: '14px',
+                          boxShadow: '0 4px 14px rgba(0,0,0,0.06)'
+                        }}>
+                          <div style={{ padding: '6px 12px', background: '#F9FAFB', borderBottom: '1px solid var(--border-subtle)', fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-muted)' }}>
+                            CLIENTES REGISTRADOS ENCONTRADOS ({filteredClients.length}):
+                          </div>
+                          {filteredClients.map(client => {
+                            const pastPurchases = clientPurchasesCountMap[client.id] || 0;
+                            const clientCard = getClientStoreCard(client);
+                            const cardStamps = clientCard ? Number(clientCard.currentStamps || 0) : 0;
+                            const cardTarget = clientCard ? Number(clientCard.stampsTarget || safeStore.stampsTarget || 6) : Number(safeStore.stampsTarget || 6);
+                            return (
+                              <div
+                                key={client.id}
+                                onClick={() => {
+                                  setIdentifiedClient(client);
+                                  setSearchQuery('');
+                                }}
+                                style={{
+                                  padding: '10px 14px',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  borderBottom: '1px solid var(--border-subtle)',
+                                  cursor: 'pointer',
+                                  gap: '10px'
+                                }}
+                                onMouseEnter={(e) => e.currentTarget.style.background = '#F6F3FF'}
+                                onMouseLeave={(e) => e.currentTarget.style.background = '#FFFFFF'}
+                              >
+                                <div>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                    <strong style={{ fontSize: '0.92rem' }}>{client.name}</strong>
+                                    {pastPurchases > 0 ? (
+                                      <span className="badge badge-accent" style={{ fontSize: '0.68rem', padding: '2px 6px' }}>
+                                        ⭐ {pastPurchases} {pastPurchases === 1 ? 'compra previa aquí' : 'compras previas aquí'}
+                                      </span>
+                                    ) : (
+                                      <span className="badge badge-secondary" style={{ fontSize: '0.68rem', padding: '2px 6px' }}>
+                                        Registrado en fidely
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '2px' }}>
+                                    Cédula: <strong>{client.docId}</strong> • Tlf: {client.phone}
+                                  </div>
+                                </div>
+
+                                <div style={{ textAlign: 'right', flexShrink: 0 }}>
+                                  <div style={{ fontWeight: 800, fontSize: '0.86rem', color: 'var(--c-primary)' }}>
+                                    ⭐ {cardStamps}/{cardTarget} sellos
+                                  </div>
+                                  <span className="btn btn-outline" style={{ padding: '3px 8px', fontSize: '0.7rem', marginTop: '2px' }}>
+                                    Seleccionar
+                                  </span>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {/* When search has no results */}
+                      {searchQuery.trim() !== '' && filteredClients.length === 0 && (
+                        <div style={{
+                          padding: '16px',
+                          textAlign: 'center',
+                          background: '#FFFDF5',
+                          border: '1.5px dashed #FDE68A',
+                          borderRadius: 'var(--radius-md)',
+                          marginBottom: '14px'
+                        }}>
+                          <div style={{ fontWeight: 800, fontSize: '0.9rem', color: '#92400E' }}>
+                            No encontramos ningún cliente registrado con "{searchQuery}"
+                          </div>
+                          <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '4px 0 0 0' }}>
+                            Pídele al cliente que escanee el código QR de tu mostrador con la app FideliClub para afiliarse y recibir su tarjeta al instante.
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Quick Toggle: Clientes frecuentes de este local */}
+                      {!identifiedClient && searchQuery.trim() === '' && (
+                        <div style={{ marginBottom: '12px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 0' }}>
+                            <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)', fontWeight: 600 }}>
+                              👥 Clientes con compras anteriores en este local: <strong>{previousStoreClients.length}</strong>
+                            </span>
+                            {previousStoreClients.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setShowStoreClientsList(!showStoreClientsList)}
+                                className="btn btn-outline"
+                                style={{ padding: '3px 8px', fontSize: '0.72rem' }}
+                              >
+                                {showStoreClientsList ? 'Ocultar Lista' : 'Ver Clientes del Local'}
+                              </button>
+                            )}
+                          </div>
+
+                          {showStoreClientsList && previousStoreClients.length > 0 && (
+                            <div style={{
+                              background: '#FFFFFF',
+                              border: '1px solid var(--border-subtle)',
+                              borderRadius: 'var(--radius-sm)',
+                              maxHeight: '180px',
+                              overflowY: 'auto',
+                              marginTop: '6px',
+                              boxShadow: '0 2px 8px rgba(0,0,0,0.05)'
+                            }}>
+                              {previousStoreClients.map(client => {
+                                const count = clientPurchasesCountMap[client.id] || 0;
+                                const clientCard = getClientStoreCard(client);
+                                const cardStamps = clientCard ? Number(clientCard.currentStamps || 0) : 0;
+                                const cardTarget = clientCard ? Number(clientCard.stampsTarget || safeStore.stampsTarget || 6) : Number(safeStore.stampsTarget || 6);
                                 return (
                                   <div
-                                    key={sIdx}
+                                    key={client.id}
+                                    onClick={() => {
+                                      setIdentifiedClient(client);
+                                      setShowStoreClientsList(false);
+                                    }}
                                     style={{
-                                      width: '20px',
-                                      height: '20px',
-                                      borderRadius: '50%',
-                                      background: isFilled ? 'var(--c-primary)' : isNext ? '#FEF3C7' : '#F3F4F6',
-                                      border: isNext ? '2px dashed #F59E0B' : '1px solid #E5E7EB',
+                                      padding: '8px 12px',
                                       display: 'flex',
                                       alignItems: 'center',
-                                      justifyContent: 'center',
-                                      fontSize: '10px',
-                                      color: isFilled ? '#FFF' : '#92400E',
-                                      fontWeight: 800
+                                      justifyContent: 'space-between',
+                                      borderBottom: '1px solid var(--border-subtle)',
+                                      cursor: 'pointer'
                                     }}
-                                    title={isFilled ? `Sello ${sIdx + 1}` : isNext ? 'Próximo sello a acreditar (+1)' : `Pendiente ${sIdx + 1}`}
+                                    onMouseEnter={(e) => e.currentTarget.style.background = '#F9FAFB'}
+                                    onMouseLeave={(e) => e.currentTarget.style.background = '#FFFFFF'}
                                   >
-                                    {isFilled ? '✓' : isNext ? '+1' : sIdx + 1}
+                                    <div>
+                                      <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>{client.name}</div>
+                                      <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                                        Cédula: {client.docId} • {count} {count === 1 ? 'compra anterior' : 'compras anteriores'}
+                                      </div>
+                                    </div>
+                                    <span className="badge badge-accent" style={{ fontSize: '0.74rem' }}>
+                                      ⭐ {cardStamps}/{cardTarget} sellos
+                                    </span>
                                   </div>
                                 );
                               })}
                             </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Identified Client Card */}
+                      {identifiedClient ? (
+                        <div style={{
+                          background: '#FDF2F4',
+                          border: '1px solid #F3D0D8',
+                          borderRadius: '18px',
+                          padding: '16px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '12px'
+                        }}>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                              <div style={{
+                                width: '44px',
+                                height: '44px',
+                                borderRadius: '50%',
+                                background: '#70092B',
+                                border: '2px solid #F5B700',
+                                color: '#FFFFFF',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                fontWeight: 800,
+                                fontSize: '0.96rem',
+                                flexShrink: 0
+                              }}>
+                                {identifiedClient.name.slice(0, 2).toUpperCase()}
+                              </div>
+                              <div>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                  <strong style={{ fontSize: '1rem', color: '#1C1917' }}>{identifiedClient.name}</strong>
+                                  <span className="badge badge-vino">{identifiedClient.tier}</span>
+                                </div>
+                                <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                                  Cédula: <strong>{identifiedClient.docId}</strong> • {identifiedClient.phone}
+                                </div>
+                                {clientPurchasesCountMap[identifiedClient.id] > 0 && (
+                                  <div style={{ fontSize: '0.72rem', color: '#70092B', fontWeight: 700, marginTop: '2px' }}>
+                                    {clientPurchasesCountMap[identifiedClient.id]} compras previas en este local
+                                  </div>
+                                )}
+                              </div>
+                            </div>
                           </div>
-                        ) : (
-                          <div>
-                            <div style={{ fontSize: '0.86rem', fontWeight: 800, color: 'var(--c-primary)' }}>
-                              🎁 Recompensa: {req.rewardTitle}
-                            </div>
-                            <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                              Costo: {req.stampsCost || req.stampsRequired || 0} sellos
-                            </div>
+
+                          {/* Tarjeta de Sellos del Cliente (Limpia en Blanco & Dorado/Vinotinto) */}
+                          {(() => {
+                            const clientCard = getClientStoreCard(identifiedClient);
+                            const currentStamps = clientCard ? Number(clientCard.currentStamps || 0) : 0;
+                            const targetStamps = clientCard ? Number(clientCard.stampsTarget || safeStore.stampsTarget || 6) : Number(safeStore.stampsTarget || 6);
+                            const rawRewards = (selectedStore.stampRewards && selectedStore.stampRewards.length > 0)
+                              ? selectedStore.stampRewards
+                              : (clientCard?.stampRewards || [
+                                { id: 'def_r', stamps: targetStamps, title: selectedStore.rewardTitle || 'Premio de Fidelidad', icon: '🎁' }
+                              ]);
+                            const rewards = [...rawRewards].sort((a, b) => Number(a.stamps) - Number(b.stamps));
+                            const canClaimAny = rewards.some(r => currentStamps >= Number(r.stamps));
+                            const nextReward = rewards.find(r => currentStamps < Number(r.stamps)) || rewards[rewards.length - 1];
+
+                            return (
+                              <div style={{
+                                background: '#FFFFFF',
+                                border: '1px solid #EAE0DA',
+                                padding: '10px 14px',
+                                borderRadius: '14px',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                flexWrap: 'wrap',
+                                gap: '10px'
+                              }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                  <div style={{
+                                    width: '36px',
+                                    height: '36px',
+                                    borderRadius: '50%',
+                                    background: canClaimAny ? '#FEF9E7' : '#FDF2F4',
+                                    border: `1px solid ${canClaimAny ? '#FDE68A' : '#F3D0D8'}`,
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    fontSize: '1.1rem',
+                                    flexShrink: 0
+                                  }}>
+                                    {canClaimAny ? '🎁' : '⭐'}
+                                  </div>
+                                  <div>
+                                    <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 800 }}>
+                                      Tarjeta de Sellos
+                                    </div>
+                                    <div style={{ fontSize: '1.08rem', fontWeight: 800, color: '#70092B', lineHeight: 1.2 }}>
+                                      {currentStamps} de {targetStamps} <span style={{ fontSize: '0.78rem', fontWeight: 600 }}>sellos</span>
+                                    </div>
+                                  </div>
+                                </div>
+                                <span className={`badge ${canClaimAny ? 'badge-gold' : 'badge-gray'}`}>
+                                  {canClaimAny ? 'Premio listo' : `Meta: ${nextReward?.title || 'Premio'}`}
+                                </span>
+                              </div>
+                            );
+                          })()}
+
+                          {/* Botones Pill Limpios */}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              onClick={() => setShowClientStampsHistoryModal(true)}
+                              className="btn btn-secondary btn-sm"
+                            >
+                              <History size={14} color="#70092B" />
+                              <span>Historial ({clientStoreStampHistory.length})</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIdentifiedClient(null);
+                                if (activeQrCreditUsd > 0) handleCancelApprovedQrCredit();
+                              }}
+                              className="btn btn-outline btn-sm"
+                            >
+                              Cambiar
+                            </button>
+                          </div>
+
+                          {/* Premios listos para canjear (Compacto en Dorado & Vinotinto) */}
+                          {(() => {
+                            const clientCard = (identifiedClient.loyaltyCards || []).find(c => c.storeId === safeStore.id);
+                            if (!clientCard) return null;
+                            const currentStamps = Number(clientCard.currentStamps || 0);
+                            const rawRewards = (selectedStore.stampRewards && selectedStore.stampRewards.length > 0)
+                              ? selectedStore.stampRewards
+                              : (clientCard.stampRewards || [{ id: 'def', stamps: Number(selectedStore.stampsTarget || 6), title: selectedStore.rewardTitle || 'Premio', icon: '🎁' }]);
+                            const rewards = [...rawRewards].sort((a, b) => Number(a.stamps) - Number(b.stamps));
+                            const claimable = rewards.filter(r => currentStamps >= Number(r.stamps));
+
+                            if (claimable.length === 0) return null;
+
+                            return (
+                              <div style={{
+                                padding: '10px 12px',
+                                background: '#FEF9E7',
+                                borderRadius: '14px',
+                                border: '1px solid #FDE68A',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: '8px'
+                              }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.76rem', color: '#92400E', fontWeight: 800 }}>
+                                  <Gift size={15} color="#B45309" />
+                                  <span>Premio disponible para canjear ahora:</span>
+                                </div>
+                                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                                  {claimable.map((r, i) => (
+                                    <button
+                                      key={r.id || i}
+                                      type="button"
+                                      onClick={() => handleRedeemStampRewardInPos(r)}
+                                      className="btn btn-primary btn-sm"
+                                      title={`Canjear "${r.title}" descontando ${r.stamps} sellos`}
+                                    >
+                                      <span>{r.icon || '🎁'}</span>
+                                      <span>Entregar: {r.title} (-{r.stamps} sellos)</span>
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            );
+                          })()}
+                        </div>
+                      ) : (
+                        <div style={{
+                          padding: '14px',
+                          textAlign: 'center',
+                          background: '#FAFAFA',
+                          borderRadius: 'var(--radius-md)',
+                          border: '1.5px dashed var(--border-subtle)',
+                          color: 'var(--text-muted)',
+                          fontSize: '0.82rem'
+                        }}>
+                          <QrCode size={22} style={{ opacity: 0.6, marginBottom: '4px', color: 'var(--c-primary)' }} />
+                          <div>Escribe la cédula o teléfono arriba para consultar si el cliente ya está registrado.</div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Regla mínima compacta (sin tarjeta larga de reglas) */}
+                    <div style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '10px',
+                      padding: '12px 16px',
+                      background: '#FFFFFF',
+                      border: '1px solid #EAE0DA',
+                      borderRadius: '16px',
+                      fontSize: '0.80rem',
+                      color: 'var(--text-muted)'
+                    }}>
+                      <span>
+                        Compra mínima para sello: <strong style={{ color: '#70092B' }}>US${storeMinPurchase.toFixed(2)}</strong>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowStoreProfileModal(true)}
+                        style={{
+                          background: 'none',
+                          border: 'none',
+                          color: '#70092B',
+                          fontWeight: 700,
+                          fontSize: '0.76rem',
+                          cursor: 'pointer',
+                          textDecoration: 'underline'
+                        }}
+                      >
+                        Editar mínimo
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Right Column: Checkout Form & Stats */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+                    <div className="glass-panel" style={{ padding: '22px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '16px', flexWrap: 'wrap', gap: '8px' }}>
+                        <h3 style={{ fontSize: '1.05rem', fontWeight: 800, margin: 0, color: '#1C1917' }}>
+                          2. Registro de Cobro
+                        </h3>
+                        <span style={{
+                          fontSize: '0.74rem',
+                          fontWeight: 800,
+                          color: '#70092B',
+                          background: '#FDF2F5',
+                          border: '1px solid #F5CFD9',
+                          padding: '4px 12px',
+                          borderRadius: '9999px'
+                        }}>
+                          BCV: {config.vesExchangeRate} Bs/$
+                        </span>
+
+                        {/* Mode Switch: Factura por Ítems vs Venta Rápida (Oculto temporalmente por solicitud de catálogo y precios) */}
+                        {false && (
+                          <div style={{
+                            display: 'flex',
+                            background: '#F8FAFC',
+                            padding: '3px',
+                            borderRadius: '10px',
+                            border: '1px solid #E2E8F0'
+                          }}>
+                            <button
+                              type="button"
+                              onClick={() => setBillingMode('ITEMS')}
+                              style={{
+                                padding: '6px 12px',
+                                borderRadius: '8px',
+                                border: 'none',
+                                fontSize: '0.75rem',
+                                fontWeight: 800,
+                                cursor: 'pointer',
+                                background: billingMode === 'ITEMS' ? 'var(--c-primary)' : 'transparent',
+                                color: billingMode === 'ITEMS' ? '#FFFFFF' : 'var(--text-muted)',
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '5px',
+                                transition: 'all 0.15s ease'
+                              }}
+                            >
+                              <ShoppingCart size={13} />
+                              <span>Factura por Ítems ({cartItems.length})</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setBillingMode('QUICK')}
+                              style={{
+                                padding: '6px 12px',
+                                borderRadius: '8px',
+                                border: 'none',
+                                fontSize: '0.75rem',
+                                fontWeight: 800,
+                                cursor: 'pointer',
+                                background: billingMode === 'QUICK' ? 'var(--c-primary)' : 'transparent',
+                                color: billingMode === 'QUICK' ? '#FFFFFF' : 'var(--text-muted)',
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '5px',
+                                transition: 'all 0.15s ease'
+                              }}
+                            >
+                              <Calculator size={13} />
+                              <span>Monto Rápido</span>
+                            </button>
                           </div>
                         )}
                       </div>
-                    </div>
 
-                    {/* Action Buttons */}
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (isRewardClaim) {
-                            handleRejectStampRewardClaim(req);
-                          } else if (isStamp) {
-                            handleRejectStampRequest(req);
-                          } else {
-                            setSelectedPendingRedemption(req);
-                            setShowRejectForm(true);
-                          }
-                        }}
-                        className="btn btn-outline"
-                        style={{
-                          padding: '9px 16px',
-                          fontSize: '0.82rem',
-                          color: 'var(--c-rose)',
-                          borderColor: '#FECDD3'
-                        }}
-                      >
-                        ✕ Rechazar
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (isRewardClaim) {
-                            handleApproveStampRewardClaim(req);
-                          } else if (isStamp) {
-                            handleApproveStampRequest(req);
-                          } else {
-                            handleApprovePendingRedemption(req);
-                          }
-                        }}
-                        className="btn btn-accent"
-                        style={{
-                          padding: '10px 20px',
-                          fontSize: '0.88rem',
-                          fontWeight: 900,
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '6px',
-                          background: isRewardClaim ? '#16A34A' : undefined,
-                          borderColor: isRewardClaim ? '#15803D' : undefined,
-                          boxShadow: isRewardClaim 
-                            ? '0 4px 12px rgba(22, 163, 74, 0.3)' 
-                            : '0 4px 12px rgba(156, 56, 42, 0.2)'
-                        }}
-                      >
-                        <CheckCircle2 size={16} />
-                        <span>{isRewardClaim ? '🎁 Aprobar y Entregar Premio' : isStamp ? '✓ Aprobar Sello (+1)' : '✓ Aprobar Canje'}</span>
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {/* Approved Stamps & Redemptions History for Today */}
-          {(() => {
-            const approvedToday = redemptions.filter(r => 
-              r.status === 'APROBADO' && 
-              isMatchStore(r.storeId, safeStore.id, r.storeName, safeStore.name)
-            ).slice(0, 10);
-
-            if (approvedToday.length === 0) return null;
-
-            return (
-              <div className="glass-panel" style={{ padding: '20px' }}>
-                <h4 style={{ fontSize: '0.92rem', fontWeight: 800, color: 'var(--text-main)', marginBottom: '14px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <Award size={16} color="var(--c-primary)" />
-                  <span>Sellos & Canjes Aprobados Recientes ({safeStore.name})</span>
-                </h4>
-
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                  {approvedToday.map(appr => (
-                    <div
-                      key={appr.id}
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        padding: '10px 14px',
-                        background: '#F9FAFB',
-                        borderRadius: '10px',
-                        fontSize: '0.82rem'
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                        <div style={{
-                          width: '24px',
-                          height: '24px',
-                          borderRadius: '50%',
-                          background: '#DCFCE7',
-                          color: '#15803D',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          fontWeight: 900,
-                          fontSize: '12px'
-                        }}>
-                          ✓
+                      <form onSubmit={handleRegisterPurchase}>
+                        {/* Reference & Tax Control input */}
+                        <div className="form-group" style={{ marginBottom: '14px' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                            <label className="form-label" style={{ marginBottom: 0 }}>
+                              N° Factura / Referencia
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() => setInvoiceRef(`FAC-${Date.now().toString().slice(-5)}`)}
+                              className="quick-action-chip chip-vino"
+                              style={{ padding: '4px 10px', fontSize: '0.72rem' }}
+                            >
+                              + Autogenerar
+                            </button>
+                          </div>
+                          <input
+                            type="text"
+                            className="form-input"
+                            placeholder="Ej. FAC-01048"
+                            value={invoiceRef}
+                            onChange={(e) => setInvoiceRef(e.target.value)}
+                            style={{
+                              borderColor: isDuplicateRef ? 'var(--c-rose)' : undefined,
+                              textTransform: 'uppercase'
+                            }}
+                          />
                         </div>
-                        <div>
-                          <span style={{ fontWeight: 700, color: 'var(--text-main)' }}>{appr.clientName}</span>
-                          <span style={{ color: 'var(--text-dim)', marginLeft: '8px' }}>
-                            {appr.approvedAt || appr.dateUsed || appr.date}
-                          </span>
-                        </div>
-                      </div>
 
-                      <div style={{ fontWeight: 800, color: '#15803D' }}>
-                        {(appr.type === 'STAMP_REWARD_CLAIM' || appr.isRewardClaim || (appr.rewardTitle && !appr.rewardTitle.includes('+1 Sello')))
-                          ? `🎁 Premio Canjeado: ${appr.rewardTitle || 'Premio'}`
-                          : `+1 Sello Digital Acreditado`}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            );
-          })()}
-        </div>
-      )}
+                        {/* MODE A: FACTURACIÓN POR ÍTEMS & CATÁLOGO */}
+                        {billingMode === 'ITEMS' && (
+                          <div style={{ marginBottom: '16px' }}>
+                            {/* Catalog Picker */}
+                            <div style={{
+                              background: '#FFFFFF',
+                              border: '1px solid var(--border-subtle)',
+                              borderRadius: 'var(--radius-md)',
+                              padding: '14px',
+                              marginBottom: '14px'
+                            }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
+                                <span style={{ fontSize: '0.80rem', fontWeight: 800, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                  <Package size={14} color="var(--c-primary)" />
+                                  Agregar del Catálogo de {safeStore.name}
+                                </span>
+                                <div style={{ display: 'flex', gap: '6px' }}>
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowQuickItemModal(true)}
+                                    className="btn btn-secondary"
+                                    style={{ padding: '4px 10px', fontSize: '0.72rem', display: 'flex', alignItems: 'center', gap: '4px' }}
+                                  >
+                                    <Plus size={13} />
+                                    <span>+ Ítem Manual</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveTab('PRODUCTS_CATALOG')}
+                                    className="btn btn-outline hide-on-mobile"
+                                    style={{ padding: '4px 10px', fontSize: '0.72rem' }}
+                                  >
+                                    ⚙️ Catálogo
+                                  </button>
+                                </div>
+                              </div>
 
-      
-          {/* MODULE 3: CATÁLOGO DE PRODUCTOS Y PRECIOS (Ocultado temporalmente) */}
-          {false && activeTab === 'PRODUCTS_CATALOG' && (
-            <div style={{ maxWidth: '1080px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '20px' }}>
-              {/* Header Panel */}
-              <div className="glass-panel" style={{ padding: '20px 24px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '14px' }}>
-                <div>
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '4px 12px', borderRadius: '20px', background: 'var(--c-secondary-soft)', color: 'var(--c-primary)', fontWeight: 800, fontSize: '0.75rem', marginBottom: '8px' }}>
-                    <Package size={13} />
-                    <span>Inventario & Lista de Precios • {safeStore.name}</span>
-                  </div>
-                  <h2 style={{ fontSize: '1.35rem', fontWeight: 800, color: 'var(--text-main)', margin: '0 0 4px' }}>
-                    Catálogo de Productos y Servicios
-                  </h2>
-                  <p style={{ fontSize: '0.82rem', color: 'var(--text-muted)', margin: 0 }}>
-                    Configura tus ítems, precios en USD/Bs y alícuota de IVA para agilizar las ventas en caja y el cálculo de sellos.
-                  </p>
-                </div>
+                              {/* Quick Search */}
+                              <input
+                                type="text"
+                                placeholder="Buscar producto o servicio..."
+                                value={productSearch}
+                                onChange={(e) => setProductSearch(e.target.value)}
+                                className="form-input"
+                                style={{ fontSize: '0.80rem', padding: '6px 10px', marginBottom: '10px' }}
+                              />
 
-                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingProduct(null);
-                      setProductForm({ code: '', name: '', category: 'Servicio', priceUsd: 10, taxType: 'GRAVABLE_16', isService: true, stock: 100 });
-                      setShowProductModal(true);
-                    }}
-                    className="btn btn-accent"
-                    style={{ padding: '10px 18px', fontSize: '0.84rem', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-                  >
-                    <Plus size={16} />
-                    <span>+ Nuevo Producto / Servicio</span>
-                  </button>
-                </div>
-              </div>
+                              {/* Product Chips */}
+                              {storeProducts.length === 0 ? (
+                                <div style={{ padding: '12px', textAlign: 'center', background: '#F8FAFC', borderRadius: '8px', fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                                  No tienes productos guardados en esta tienda aún.{' '}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setProductForm({ code: '', name: '', category: 'Servicio', priceUsd: 10, taxType: 'GRAVABLE_16', isService: true, stock: 100 });
+                                      setShowProductModal(true);
+                                    }}
+                                    style={{ background: 'none', border: 'none', color: 'var(--c-primary)', fontWeight: 800, cursor: 'pointer', textDecoration: 'underline' }}
+                                  >
+                                    + Crear primer producto
+                                  </button>
+                                  {' '}o añade un <strong>+ Ítem Manual</strong>.
+                                </div>
+                              ) : (
+                                <div style={{
+                                  display: 'grid',
+                                  gridTemplateColumns: 'repeat(auto-fill, minmax(170px, 1fr))',
+                                  gap: '8px',
+                                  maxHeight: '160px',
+                                  overflowY: 'auto',
+                                  paddingRight: '4px'
+                                }}>
+                                  {storeProducts
+                                    .filter(p => !productSearch.trim() || p.name.toLowerCase().includes(productSearch.toLowerCase()) || (p.code && p.code.toLowerCase().includes(productSearch.toLowerCase())))
+                                    .map(p => {
+                                      const pVes = ((parseFloat(p.priceUsd) || 0) * (config.vesExchangeRate || 1)).toFixed(2);
+                                      return (
+                                        <div
+                                          key={p.id}
+                                          onClick={() => handleAddToCart(p)}
+                                          style={{
+                                            padding: '8px 10px',
+                                            borderRadius: '8px',
+                                            border: '1px solid #E2E8F0',
+                                            background: '#F8FAFC',
+                                            cursor: 'pointer',
+                                            display: 'flex',
+                                            flexDirection: 'column',
+                                            justifyContent: 'space-between',
+                                            transition: 'all 0.15s ease'
+                                          }}
+                                          onMouseEnter={(e) => e.currentTarget.style.borderColor = 'var(--c-primary)'}
+                                          onMouseLeave={(e) => e.currentTarget.style.borderColor = '#E2E8F0'}
+                                          title="Haz clic para agregar a la factura"
+                                        >
+                                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '4px', marginBottom: '3px' }}>
+                                            <span style={{ fontWeight: 700, fontSize: '0.78rem', color: 'var(--text-main)', lineHeight: 1.2 }}>
+                                              {p.name}
+                                            </span>
+                                            <span style={{
+                                              fontSize: '0.60rem',
+                                              fontWeight: 800,
+                                              padding: '1px 5px',
+                                              borderRadius: '4px',
+                                              background: p.taxType === 'EXENTO_0' ? '#E0F2FE' : '#DCFCE7',
+                                              color: p.taxType === 'EXENTO_0' ? '#0369A1' : '#15803D'
+                                            }}>
+                                              {p.taxType === 'EXENTO_0' ? 'Exento' : '16%'}
+                                            </span>
+                                          </div>
+                                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
+                                            <span style={{ fontSize: '0.86rem', fontWeight: 800, color: 'var(--c-primary)' }}>
+                                              ${parseFloat(p.priceUsd).toFixed(2)}
+                                            </span>
+                                            <span style={{ fontSize: '0.66rem', color: 'var(--text-muted)' }}>
+                                              Bs. {pVes}
+                                            </span>
+                                          </div>
+                                        </div>
+                                      );
+                                    })}
+                                </div>
+                              )}
+                            </div>
 
-              {/* Stats & Search Bar */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '12px' }}>
-                <div style={{ background: '#FFFFFF', padding: '14px 18px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)' }}>
-                  <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>
-                    Total Ítems en Catálogo
-                  </div>
-                  <div style={{ fontSize: '1.35rem', fontWeight: 900, color: 'var(--c-primary)', marginTop: '2px' }}>
-                    {storeProducts.length}
-                  </div>
-                </div>
+                            {/* Cart / Invoice Items Table */}
+                            <div style={{
+                              background: '#FFFFFF',
+                              border: '1.5px solid var(--border-subtle)',
+                              borderRadius: 'var(--radius-md)',
+                              padding: '14px',
+                              marginBottom: '14px'
+                            }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                                <strong style={{ fontSize: '0.86rem', color: 'var(--text-main)' }}>
+                                  Renglones de la Factura ({cartItems.length})
+                                </strong>
+                                {cartItems.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setCartItems([])}
+                                    style={{ background: 'none', border: 'none', color: 'var(--c-rose)', fontSize: '0.72rem', cursor: 'pointer', fontWeight: 700 }}
+                                  >
+                                    Vaciar Carrito
+                                  </button>
+                                )}
+                              </div>
 
-                <div style={{ background: '#FFFFFF', padding: '14px 18px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)' }}>
-                  <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>
-                    Tasa Oficial del Día (VES)
-                  </div>
-                  <div style={{ fontSize: '1.35rem', fontWeight: 900, color: '#15803D', marginTop: '2px' }}>
-                    1 USD = Bs. {config.vesExchangeRate?.toFixed(2)}
-                  </div>
-                </div>
+                              {cartItems.length === 0 ? (
+                                <div style={{
+                                  padding: '24px 16px',
+                                  textAlign: 'center',
+                                  color: 'var(--text-muted)',
+                                  fontSize: '0.80rem',
+                                  border: '1px dashed #E5E7EB',
+                                  borderRadius: '8px',
+                                  background: '#FAFAFA'
+                                }}>
+                                  🛒 Factura vacía. Selecciona un producto arriba o pulsa <strong>"+ Ítem Manual"</strong> para facturar.
+                                </div>
+                              ) : (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                                  {cartItems.map((item) => {
+                                    const rowTotalUsd = (parseFloat(item.priceUsd) || 0) * (parseInt(item.quantity) || 1);
+                                    const rowTotalVes = rowTotalUsd * (config.vesExchangeRate || 1);
+                                    return (
+                                      <div
+                                        key={item.id}
+                                        style={{
+                                          display: 'flex',
+                                          alignItems: 'center',
+                                          justifyContent: 'space-between',
+                                          padding: '8px 10px',
+                                          background: '#F8FAFC',
+                                          borderRadius: '8px',
+                                          border: '1px solid #E2E8F0',
+                                          gap: '10px',
+                                          flexWrap: 'wrap'
+                                        }}
+                                      >
+                                        <div style={{ minWidth: '130px', flex: 1 }}>
+                                          <div style={{ fontWeight: 700, fontSize: '0.82rem', color: 'var(--text-main)' }}>
+                                            {item.name}
+                                          </div>
+                                          <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                            <span>${parseFloat(item.priceUsd).toFixed(2)} c/u</span>
+                                            <span>•</span>
+                                            <span style={{ color: item.taxType === 'EXENTO_0' ? '#0369A1' : '#15803D', fontWeight: 700 }}>
+                                              {item.taxType === 'EXENTO_0' ? 'Exento (0%)' : 'Gravable (16% IVA)'}
+                                            </span>
+                                          </div>
+                                        </div>
 
-                <div style={{ background: '#FFFFFF', padding: '14px 18px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <div>
-                    <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>
-                      Modo de Facturación
-                    </div>
-                    <div style={{ fontSize: '0.90rem', fontWeight: 800, color: 'var(--text-main)', marginTop: '2px' }}>
-                      {billingMode === 'ITEMS' ? '🛒 Por Ítems del Catálogo' : '💵 Monto Libre Rápido'}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setBillingMode('ITEMS');
-                      setActiveTab('REGISTER_SALE');
-                    }}
-                    className="btn btn-secondary"
-                    style={{ padding: '6px 12px', fontSize: '0.74rem' }}
-                  >
-                    Ir a Cobrar
-                  </button>
-                </div>
-              </div>
+                                        {/* Stepper */}
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleUpdateItemQty(item.id, -1)}
+                                            style={{
+                                              width: '24px',
+                                              height: '24px',
+                                              borderRadius: '6px',
+                                              border: '1px solid #CBD5E1',
+                                              background: '#FFFFFF',
+                                              fontSize: '0.85rem',
+                                              fontWeight: 800,
+                                              cursor: 'pointer',
+                                              display: 'flex',
+                                              alignItems: 'center',
+                                              justifyContent: 'center'
+                                            }}
+                                          >
+                                            -
+                                          </button>
+                                          <span style={{ fontWeight: 800, fontSize: '0.86rem', minWidth: '18px', textAlign: 'center' }}>
+                                            {item.quantity}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleUpdateItemQty(item.id, 1)}
+                                            style={{
+                                              width: '24px',
+                                              height: '24px',
+                                              borderRadius: '6px',
+                                              border: '1px solid #CBD5E1',
+                                              background: '#FFFFFF',
+                                              fontSize: '0.85rem',
+                                              fontWeight: 800,
+                                              cursor: 'pointer',
+                                              display: 'flex',
+                                              alignItems: 'center',
+                                              justifyContent: 'center'
+                                            }}
+                                          >
+                                            +
+                                          </button>
+                                        </div>
 
-              {/* Search & Filter */}
-              <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
-                <div style={{ position: 'relative', flex: '1 1 240px' }}>
-                  <Search size={16} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dim)' }} />
-                  <input
-                    type="text"
-                    className="form-input"
-                    placeholder="Buscar por nombre, código o categoría..."
-                    value={productSearch}
-                    onChange={(e) => setProductSearch(e.target.value)}
-                    style={{ paddingLeft: '36px' }}
-                  />
-                  {productSearch && (
-                    <button
-                      onClick={() => setProductSearch('')}
-                      style={{ position: 'absolute', right: '10px', top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-dim)' }}
-                    >
-                      ✕
-                    </button>
-                  )}
-                </div>
-              </div>
+                                        {/* Row Total */}
+                                        <div style={{ textAlign: 'right', minWidth: '85px' }}>
+                                          <div style={{ fontWeight: 800, fontSize: '0.88rem', color: 'var(--c-primary)' }}>
+                                            ${rowTotalUsd.toFixed(2)}
+                                          </div>
+                                          <div style={{ fontSize: '0.66rem', color: 'var(--text-muted)' }}>
+                                            Bs. {rowTotalVes.toFixed(2)}
+                                          </div>
+                                        </div>
 
-              {/* Products List / Table */}
-              {storeProducts.length === 0 ? (
-                <div className="glass-panel" style={{ padding: '48px 24px', textAlign: 'center', background: '#FFFFFF' }}>
-                  <div style={{
-                    width: '64px',
-                    height: '64px',
-                    borderRadius: '50%',
-                    background: 'var(--c-secondary-soft)',
-                    color: 'var(--c-primary)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    margin: '0 auto 16px'
-                  }}>
-                    <Package size={32} />
-                  </div>
-                  <h3 style={{ fontSize: '1.15rem', fontWeight: 800, color: 'var(--text-main)', margin: '0 0 6px' }}>
-                    Tu catálogo de productos está vacío
-                  </h3>
-                  <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', maxWidth: '420px', margin: '0 auto 20px', lineHeight: 1.5 }}>
-                    Registra tus productos o servicios con su precio en dólares y tipo de IVA (16% o Exento) para facturar rápido en caja.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingProduct(null);
-                      setProductForm({ code: '', name: '', category: 'Servicio', priceUsd: 10, taxType: 'GRAVABLE_16', isService: true, stock: 100 });
-                      setShowProductModal(true);
-                    }}
-                    className="btn btn-primary"
-                    style={{ padding: '10px 20px', fontSize: '0.86rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-                  >
-                    <Plus size={16} />
-                    <span>+ Crear Primer Producto / Servicio</span>
-                  </button>
-                </div>
-              ) : (
-                <div className="glass-panel" style={{ padding: '0', overflow: 'hidden', background: '#FFFFFF' }}>
-                  <div className="custom-table-container">
-                    <table className="custom-table" style={{ fontSize: '0.82rem' }}>
-                      <thead>
-                        <tr>
-                          <th>Código</th>
-                          <th>Producto / Servicio</th>
-                          <th>Categoría</th>
-                          <th>Precio USD</th>
-                          <th>Ref. Bolívares (VES)</th>
-                          <th>IVA Alícuota</th>
-                          <th style={{ textAlign: 'right' }}>Acciones</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {storeProducts
-                          .filter(p => !productSearch.trim() || 
-                            p.name.toLowerCase().includes(productSearch.toLowerCase()) || 
-                            (p.code && p.code.toLowerCase().includes(productSearch.toLowerCase())) ||
-                            (p.category && p.category.toLowerCase().includes(productSearch.toLowerCase()))
-                          )
-                          .map(p => {
-                            const pVes = ((parseFloat(p.priceUsd) || 0) * (config.vesExchangeRate || 1)).toFixed(2);
-                            return (
-                              <tr key={p.id}>
-                                <td>
-                                  <span style={{ fontFamily: 'monospace', fontWeight: 700, fontSize: '0.76rem', color: 'var(--text-muted)' }}>
-                                    {p.code || 'S/C'}
+                                        {/* Remove Button */}
+                                        <button
+                                          type="button"
+                                          onClick={() => handleRemoveFromCart(item.id)}
+                                          style={{
+                                            background: 'none',
+                                            border: 'none',
+                                            color: 'var(--c-rose)',
+                                            cursor: 'pointer',
+                                            padding: '4px',
+                                            display: 'flex',
+                                            alignItems: 'center'
+                                          }}
+                                          title="Quitar ítem"
+                                        >
+                                          <Trash2 size={15} />
+                                        </button>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Accounting Breakdown */}
+                            {cartItems.length > 0 && (
+                              <div style={{
+                                background: '#F8FAFC',
+                                border: '1.5px solid #E2E8F0',
+                                borderRadius: 'var(--radius-md)',
+                                padding: '14px',
+                                marginBottom: '14px'
+                              }}>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                                  <span style={{ fontSize: '0.74rem', textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 800, color: 'var(--c-primary)' }}>
+                                    Desglose Contable Fiscal (Bimoneda)
                                   </span>
-                                </td>
-                                <td>
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                    <div style={{
-                                      width: '30px',
-                                      height: '30px',
-                                      borderRadius: '8px',
-                                      background: p.isService ? '#EEF2FF' : '#FEF3C7',
-                                      color: p.isService ? '#4F46E5' : '#D97706',
-                                      display: 'flex',
-                                      alignItems: 'center',
-                                      justifyContent: 'center',
-                                      fontSize: '13px',
-                                      flexShrink: 0
-                                    }}>
-                                      {p.isService ? '✂️' : '📦'}
+                                  <span style={{ fontSize: '0.70rem', color: '#15803D', background: '#DCFCE7', padding: '2px 8px', borderRadius: '12px', fontWeight: 700 }}>
+                                    ✓ Precios con IVA Incluido
+                                  </span>
+                                </div>
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', fontSize: '0.80rem' }}>
+                                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                                    <span style={{ color: 'var(--text-muted)' }}>Base Imponible Gravable:</span>
+                                    <strong>${cartTaxable16BaseUsd.toFixed(2)} ({(cartTaxable16BaseUsd * config.vesExchangeRate).toFixed(2)} VES)</strong>
+                                  </div>
+                                  {cartExemptUsd > 0 && (
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', color: '#0369A1' }}>
+                                      <span>Ventas Exentas (0% IVA):</span>
+                                      <strong>${cartExemptUsd.toFixed(2)} ({(cartExemptUsd * config.vesExchangeRate).toFixed(2)} VES)</strong>
                                     </div>
-                                    <div>
-                                      <strong style={{ color: 'var(--text-main)', fontSize: '0.88rem' }}>{p.name}</strong>
-                                      <div style={{ fontSize: '0.70rem', color: 'var(--text-dim)' }}>
-                                        {p.isService ? 'Servicio' : `Stock: ${p.stock ?? 'N/A'}`}
+                                  )}
+                                  {cartTax16Usd > 0 && (
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', color: '#15803D' }}>
+                                      <span>IVA Determinado (16% Incluido en PVP):</span>
+                                      <strong>${cartTax16Usd.toFixed(2)} ({(cartTax16Usd * config.vesExchangeRate).toFixed(2)} VES)</strong>
+                                    </div>
+                                  )}
+                                  <div style={{
+                                    display: 'flex',
+                                    justifyContent: 'space-between',
+                                    alignItems: 'center',
+                                    borderTop: '1.5px solid #E2E8F0',
+                                    paddingTop: '6px',
+                                    marginTop: '3px',
+                                    fontSize: '0.96rem'
+                                  }}>
+                                    <span style={{ fontWeight: 800, color: 'var(--text-main)' }}>Total Factura (PVP):</span>
+                                    <div style={{ textAlign: 'right' }}>
+                                      <strong style={{ color: 'var(--c-primary)', fontSize: '1.15rem' }}>
+                                        US${cartGrossTotalUsd.toFixed(2)}
+                                      </strong>
+                                      <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', fontWeight: 700 }}>
+                                        Bs. {(cartGrossTotalUsd * config.vesExchangeRate).toFixed(2)} VES
                                       </div>
                                     </div>
                                   </div>
-                                </td>
-                                <td>
-                                  <span className="badge badge-accent" style={{ fontSize: '0.72rem' }}>
-                                    {p.category || 'General'}
-                                  </span>
-                                </td>
-                                <td>
-                                  <strong style={{ color: 'var(--c-primary)', fontSize: '0.94rem' }}>
-                                    ${parseFloat(p.priceUsd || 0).toFixed(2)}
-                                  </strong>
-                                </td>
-                                <td>
-                                  <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>
-                                    Bs. {pVes}
-                                  </span>
-                                </td>
-                                <td>
-                                  <span style={{
-                                    fontSize: '0.70rem',
-                                    fontWeight: 800,
-                                    padding: '3px 8px',
-                                    borderRadius: '6px',
-                                    background: p.taxType === 'EXENTO_0' ? '#E0F2FE' : '#DCFCE7',
-                                    color: p.taxType === 'EXENTO_0' ? '#0369A1' : '#15803D'
-                                  }}>
-                                    {p.taxType === 'EXENTO_0' ? 'Exento (0%)' : 'Gravable (16%)'}
-                                  </span>
-                                </td>
-                                <td style={{ textAlign: 'right' }}>
-                                  <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center' }}>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleAddToCart(p)}
-                                      className="btn btn-secondary"
-                                      style={{ padding: '5px 10px', fontSize: '0.74rem' }}
-                                      title="Agregar a la factura actual"
-                                    >
-                                      <ShoppingCart size={13} />
-                                      <span style={{ marginLeft: '4px' }}>Cobrar</span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setEditingProduct(p);
-                                        setProductForm({
-                                          code: p.code || '',
-                                          name: p.name || '',
-                                          category: p.category || 'Servicio',
-                                          priceUsd: p.priceUsd || 10,
-                                          taxType: p.taxType || 'GRAVABLE_16',
-                                          isService: Boolean(p.isService),
-                                          stock: p.stock ?? 100
-                                        });
-                                        setShowProductModal(true);
-                                      }}
-                                      className="btn btn-outline"
-                                      style={{ padding: '5px 8px', fontSize: '0.74rem' }}
-                                      title="Editar producto"
-                                    >
-                                      <Edit3 size={13} />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleDeleteProduct(p.id)}
-                                      className="btn btn-outline"
-                                      style={{ padding: '5px 8px', fontSize: '0.74rem', color: 'var(--c-rose)', borderColor: '#FECDD3' }}
-                                      title="Eliminar producto"
-                                    >
-                                      <Trash2 size={13} />
-                                    </button>
-                                  </div>
-                                </td>
-                              </tr>
-                            );
-                          })}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
 
-          {/* MODULE 5: ARQUEO Y CIERRE DE TURNO */}
-          {activeTab === 'SHIFT_SUMMARY' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-              {/* Turno Header Card */}
-              <div className="glass-panel" style={{ padding: '22px 24px', background: 'linear-gradient(135deg, #FAF8F5 0%, #FFFFFF 100%)' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '16px' }}>
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
-                      <span className="badge badge-accent" style={{ fontWeight: 800 }}>TURNO EN CURSO</span>
-                      <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                        Fecha: <strong>{todayDateStr}</strong>
-                      </span>
-                    </div>
-                    <h2 style={{ fontSize: '1.35rem', fontWeight: 800, color: 'var(--text-main)', margin: '0 0 4px' }}>
-                      Cierre y Arqueo de Caja • {safeStore.name}
-                    </h2>
-                    <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', margin: 0 }}>
-                      Cajero responsable: <strong style={{ color: 'var(--text-main)' }}>{cashierDisplayName}</strong> • Sede: {safeStore.city || 'Central'}
-                    </p>
-                  </div>
-
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                    <button
-                      type="button"
-                      onClick={() => window.print()}
-                      className="btn btn-secondary"
-                      style={{ padding: '9px 16px', fontSize: '0.82rem', display: 'inline-flex', alignItems: 'center', gap: '7px' }}
-                    >
-                      <Printer size={15} />
-                      <span>Imprimir Arqueo</span>
-                    </button>
-
-                    {onLogout && (
-                      <button
-                        type="button"
-                        onClick={onLogout}
-                        className="btn btn-outline"
-                        style={{ padding: '9px 16px', fontSize: '0.82rem', color: 'var(--c-rose)', borderColor: '#FECDD3', display: 'inline-flex', alignItems: 'center', gap: '7px' }}
-                      >
-                        <LogOut size={15} />
-                        <span>Cerrar Turno</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {/* 4 Key Metric Cards */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '14px' }}>
-                <div className="glass-panel" style={{ padding: '18px 20px', background: '#FFFFFF' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                    <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>
-                      Ventas Procesadas
-                    </span>
-                    <span style={{ width: '32px', height: '32px', borderRadius: '8px', background: 'var(--c-secondary-soft)', color: 'var(--c-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                      <Receipt size={17} />
-                    </span>
-                  </div>
-                  <div style={{ fontSize: '1.65rem', fontWeight: 900, color: 'var(--text-main)', lineHeight: 1.1 }}>
-                    {validStorePurchases.length}
-                  </div>
-                  <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '6px' }}>
-                    {shiftUniqueClientsCount} clientes únicos fidelizados
-                  </div>
-                </div>
-
-                <div className="glass-panel" style={{ padding: '18px 20px', background: '#FFFFFF' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                    <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>
-                      Total Facturado USD
-                    </span>
-                    <span style={{ width: '32px', height: '32px', borderRadius: '8px', background: '#FEF3C7', color: '#B45309', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                      <DollarSign size={17} />
-                    </span>
-                  </div>
-                  <div style={{ fontSize: '1.65rem', fontWeight: 900, color: 'var(--c-primary)', lineHeight: 1.1 }}>
-                    ${shiftTotalUsd.toFixed(2)}
-                  </div>
-                  <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '6px' }}>
-                    ≈ Bs. {shiftTotalVes.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                  </div>
-                </div>
-
-                <div className="glass-panel" style={{ padding: '18px 20px', background: '#FFFFFF' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                    <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>
-                      Puntos Acreditados
-                    </span>
-                    <span style={{ width: '32px', height: '32px', borderRadius: '8px', background: '#DCFCE7', color: '#15803D', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                      <Sparkles size={17} />
-                    </span>
-                  </div>
-                  <div style={{ fontSize: '1.65rem', fontWeight: 900, color: '#15803D', lineHeight: 1.1 }}>
-                    +{shiftPointsIssued}
-                  </div>
-                  <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '6px' }}>
-                    pts emitidos en este local
-                  </div>
-                </div>
-
-                <div className="glass-panel" style={{ padding: '18px 20px', background: '#FFFFFF' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                    <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>
-                      Tasa BCV del Turno
-                    </span>
-                    <span style={{ width: '32px', height: '32px', borderRadius: '8px', background: '#FAF8F5', color: 'var(--c-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                      <RefreshCw size={16} className={isFetchingRate ? 'spin-icon' : ''} />
-                    </span>
-                  </div>
-                  <div style={{ fontSize: '1.4rem', fontWeight: 900, color: 'var(--text-main)', lineHeight: 1.1 }}>
-                    {config.vesExchangeRate} <span style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--text-muted)' }}>VES/USD</span>
-                  </div>
-                  <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '6px' }}>
-                    {dolarRateInfo?.isFallback ? 'Tasa referencial' : 'Oficial Banco Central'}
-                  </div>
-                </div>
-              </div>
-
-              {/* Today's Sales Table with Live Search */}
-              <div className="glass-panel" style={{ padding: '22px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '12px' }}>
-                  <div>
-                    <h3 style={{ fontSize: '1.05rem', fontWeight: 800, margin: '0 0 3px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      <Receipt size={17} color="var(--c-primary)" />
-                      Detalle de Facturas & Ventas del Turno
-                    </h3>
-                    <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: 0 }}>
-                      Mostrando {filteredShiftPurchases.length} de {safeStorePurchases.length} operaciones registradas
-                    </p>
-                  </div>
-
-                  <div style={{ position: 'relative', width: '280px', maxWidth: '100%' }}>
-                    <Search size={15} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dim)' }} />
-                    <input
-                      type="text"
-                      value={shiftSearchQuery}
-                      onChange={(e) => setShiftSearchQuery(e.target.value)}
-                      placeholder="Buscar por cliente o factura..."
-                      style={{
-                        width: '100%',
-                        padding: '8px 12px 8px 34px',
-                        fontSize: '0.82rem',
-                        borderRadius: 'var(--radius-sm)',
-                        border: '1px solid var(--border-subtle)',
-                        outline: 'none',
-                        background: '#FAF8F5'
-                      }}
-                    />
-                  </div>
-                </div>
-
-                {filteredShiftPurchases.length === 0 ? (
-                  <div style={{ padding: '36px 20px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
-                    {shiftSearchQuery ? 'No se encontraron facturas con ese criterio de búsqueda.' : 'Aún no hay compras registradas en este turno.'}
-                  </div>
-                ) : (
-                  <div className="custom-table-container">
-                    <table className="custom-table">
-                      <thead>
-                        <tr>
-                          <th>Factura / Ref</th>
-                          <th>Cliente</th>
-                          <th>Fecha / Hora</th>
-                          <th>Monto USD</th>
-                          <th>Monto VES</th>
-                          <th>Puntos</th>
-                          <th>Estado</th>
-                          <th>Acciones</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {filteredShiftPurchases.map(p => {
-                          const amt = p.netAmountUsd || p.amountUsd;
-                          const vesAmt = amt * config.vesExchangeRate;
-                          return (
-                            <tr key={p.id}>
-                              <td><strong>{p.reference}</strong></td>
-                              <td>{p.clientName}</td>
-                              <td style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>{p.date}</td>
-                              <td><strong style={{ color: 'var(--c-primary)' }}>${amt.toFixed(2)}</strong></td>
-                              <td style={{ fontSize: '0.82rem' }}>Bs. {vesAmt.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-                              <td>
-                                <span className="badge badge-accent">+{p.pointsEarned} pts</span>
-                              </td>
-                              <td>
-                                <span className={`badge ${
-                                  p.status === 'VALIDADA' ? 'badge-emerald' : 
-                                  p.status === 'DEVUELTA' ? 'badge-rose' : 'badge-primary'
-                                }`}>
-                                  {p.status}
-                                </span>
-                              </td>
-                              <td>
+                        {/* MODE B: VENTA RÁPIDA POR MONTO DIRECTO */}
+                        {billingMode === 'QUICK' && (
+                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '12px', marginBottom: '14px' }}>
+                            {/* Currency selector */}
+                            <div className="form-group">
+                              <label className="form-label">Moneda de Pago</label>
+                              <div style={{ display: 'flex', gap: '6px' }}>
                                 <button
                                   type="button"
-                                  onClick={() => setCompletedTicket({
-                                    reference: p.reference,
-                                    storeName: safeStore.name,
-                                    clientName: p.clientName,
-                                    amountUsd: p.amountUsd,
-                                    discountUsd: p.discountUsd || 0,
-                                    netAmountUsd: amt,
-                                    pointsEarned: p.pointsEarned,
-                                    date: p.date
-                                  })}
-                                  className="btn btn-secondary"
-                                  style={{ padding: '4px 8px', fontSize: '0.74rem', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                                  title="Reimprimir o ver ticket"
+                                  onClick={() => setCurrency('USD')}
+                                  className={`btn btn-sm ${currency === 'USD' ? 'btn-primary' : 'btn-outline'}`}
+                                  style={{ flex: 1 }}
                                 >
-                                  <Receipt size={12} />
-                                  <span>Ticket</span>
+                                  USD ($)
                                 </button>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
+                                <button
+                                  type="button"
+                                  onClick={() => setCurrency('VES')}
+                                  className={`btn btn-sm ${currency === 'VES' ? 'btn-primary' : 'btn-outline'}`}
+                                  style={{ flex: 1 }}
+                                >
+                                  Bs. (VES)
+                                </button>
+                              </div>
+                            </div>
 
-          {/* MODULE: DIFUSIÓN Y PROMOCIONES PUSH A CLIENTES FIDELIZADOS */}
-          {activeTab === 'PROMOTIONS' && (
-            <div style={{ maxWidth: '980px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '24px' }}>
-              
-              {/* Audience Banner */}
-              <div className="glass-panel" style={{
-                background: 'linear-gradient(135deg, #1E293B 0%, #0F172A 100%)',
-                color: '#FFFFFF',
-                padding: '24px 28px',
-                borderRadius: '24px',
-                border: '1px solid rgba(255,255,255,0.12)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                flexWrap: 'wrap',
-                gap: '16px'
-              }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-                  <div style={{
-                    width: '54px',
-                    height: '54px',
-                    borderRadius: '16px',
-                    background: 'linear-gradient(135deg, #DE8B76 0%, #9C382A 100%)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    boxShadow: '0 4px 14px rgba(156, 56, 42, 0.4)'
-                  }}>
-                    <Megaphone size={26} color="#FFFFFF" />
-                  </div>
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
-                      <h2 style={{ fontSize: '1.30rem', fontWeight: 900, margin: 0, color: '#FFFFFF' }}>
-                        Promociones Push a tus Clientes
-                      </h2>
-                      <span style={{
-                        fontSize: '0.66rem',
-                        fontWeight: 800,
-                        padding: '3px 8px',
-                        borderRadius: '999px',
-                        background: '#22C55E',
-                        color: '#FFFFFF'
-                      }}>
-                        Segmentación Exclusiva
-                      </span>
-                    </div>
-                    <p style={{ fontSize: '0.84rem', color: '#94A3B8', margin: 0 }}>
-                      Envía anuncios, ofertas y avisos de sellos dobles. Llegará <strong>exclusivamente</strong> a los clientes que tienen tu tarjeta de sellos.
-                    </p>
-                  </div>
-                </div>
+                            {/* Amount input */}
+                            <div className="form-group">
+                              <label className="form-label">
+                                Monto Total ({currency})
+                              </label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                className="form-input"
+                                placeholder={currency === 'USD' ? 'Ej. 35.00' : 'Ej. 1380.00'}
+                                value={amountInput}
+                                onChange={(e) => setAmountInput(e.target.value)}
+                                required={billingMode === 'QUICK'}
+                                style={{ fontSize: '1.1rem', fontWeight: 700 }}
+                              />
+                            </div>
+                          </div>
+                        )}
 
-                <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
-                  {/* Clientes Fidelizados */}
-                  <div style={{
-                    background: 'rgba(255,255,255,0.08)',
-                    border: '1px solid rgba(255,255,255,0.15)',
-                    padding: '12px 20px',
-                    borderRadius: '16px',
-                    textAlign: 'center',
-                    minWidth: '120px'
-                  }}>
-                    <div style={{ fontSize: '1.8rem', fontWeight: 900, color: '#F8FAFC', lineHeight: 1 }}>
-                      {clientsWithStoreCard.length}
-                    </div>
-                    <div style={{ fontSize: '0.72rem', color: '#94A3B8', fontWeight: 700, marginTop: '4px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                      Clientes Fidelizados
-                    </div>
-                  </div>
+                        {/* 3. SECCIÓN: CANJE DE PREMIO */}
+                        <div style={{
+                          background: '#FAF7F5',
+                          border: '1px solid #EAE0DA',
+                          borderRadius: '16px',
+                          padding: '14px 16px',
+                          marginBottom: '16px'
+                        }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                              <div style={{ width: '34px', height: '34px', borderRadius: '10px', background: '#FDF2F5', color: '#70092B', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                                <Gift size={18} />
+                              </div>
+                              <div>
+                                <strong style={{ fontSize: '0.92rem', color: '#1C1917' }}>
+                                  Canje de Premio
+                                </strong>
+                                <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontWeight: 600 }}>
+                                  {(() => {
+                                    const clientCard = (identifiedClient?.loyaltyCards || []).find(c => isMatchStore(c.storeId, safeStore.id, c.storeName, safeStore.name));
+                                    const currentStamps = clientCard ? Number(clientCard.currentStamps || 0) : 0;
+                                    const targetStamps = clientCard ? Number(clientCard.stampsTarget || safeStore.stampsTarget || 6) : Number(safeStore.stampsTarget || 6);
+                                    return identifiedClient
+                                      ? `Sellos: ${currentStamps} / ${targetStamps}`
+                                      : 'Identifica al cliente arriba para ver sus sellos';
+                                  })()}
+                                </div>
+                              </div>
+                            </div>
 
-                  {/* Cupo Push Mensual */}
-                  <div style={{
-                    background: isMonthlyLimitReached ? 'rgba(239, 68, 68, 0.15)' : 'rgba(255,255,255,0.08)',
-                    border: isMonthlyLimitReached ? '1.5px solid #EF4444' : '1px solid rgba(255,255,255,0.15)',
-                    padding: '12px 20px',
-                    borderRadius: '16px',
-                    textAlign: 'center',
-                    minWidth: '130px'
-                  }}>
-                    <div style={{ fontSize: '1.8rem', fontWeight: 900, color: isMonthlyLimitReached ? '#FCA5A5' : '#F8FAFC', lineHeight: 1 }}>
-                      {currentMonthPushesCount} <span style={{ fontSize: '0.9rem', color: '#94A3B8', fontWeight: 700 }}>/ {monthlyLimit > 0 ? monthlyLimit : '∞'}</span>
-                    </div>
-                    <div style={{ fontSize: '0.72rem', color: isMonthlyLimitReached ? '#FCA5A5' : '#94A3B8', fontWeight: 700, marginTop: '4px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                      {isMonthlyLimitReached ? '⛔ Límite Mensual' : 'Envíos este Mes'}
-                    </div>
-                  </div>
-                </div>
-              </div>
+                            {!activeQrCreditUsd && !wantsApplyCoupon && (
+                              <button
+                                type="button"
+                                disabled={!identifiedClient}
+                                onClick={() => setWantsApplyCoupon(true)}
+                                className="btn btn-primary btn-sm"
+                                style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
+                              >
+                                <QrCode size={14} />
+                                <span>Canjear / QR</span>
+                              </button>
+                            )}
+                          </div>
 
-              {/* Alerta de Límite Mensual Alcanzado si aplica */}
-              {isMonthlyLimitReached && (
-                <div style={{
-                  background: '#FEF2F2',
-                  border: '1.5px solid #FCA5A5',
-                  padding: '14px 18px',
-                  borderRadius: '16px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '12px'
-                }}>
-                  <AlertCircle size={22} color="#DC2626" style={{ flexShrink: 0 }} />
-                  <div style={{ fontSize: '0.82rem', color: '#991B1B', lineHeight: 1.45 }}>
-                    <strong>Límite mensual de difusiones push alcanzado:</strong> Tu local ha utilizado los <strong>{monthlyLimit}</strong> envíos permitidos para este mes calendario según las políticas comerciales configuradas por la administración. Podrás volver a enviar notificaciones push a partir del 1° del próximo mes.
+                          {/* SECCIÓN DE CUPONES PROMOCIONALES / DESCUENTO DEL CLIENTE */}
+                          {identifiedClient && clientAvailableCoupons.length > 0 && (
+                            <div style={{
+                              background: '#F0FDF4',
+                              border: '1.5px solid #86EFAC',
+                              borderRadius: '12px',
+                              padding: '12px 14px',
+                              marginTop: '10px',
+                              marginBottom: '10px'
+                            }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.84rem', fontWeight: 900, color: '#166534' }}>
+                                  <span>🎟️ Cupones Promocionales de este Cliente ({clientAvailableCoupons.length})</span>
+                                </div>
+                                <span style={{ fontSize: '0.70rem', color: '#15803D', fontWeight: 700 }}>
+                                  {selectedSaleCoupon ? '✓ 1 cupón en uso' : 'Selecciona para aplicar'}
+                                </span>
+                              </div>
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                                {clientAvailableCoupons.map(coupon => {
+                                  const isSelected = selectedSaleCoupon?.id === coupon.id;
+                                  return (
+                                    <div
+                                      key={coupon.id}
+                                      style={{
+                                        background: isSelected ? '#DCFCE7' : '#FFFFFF',
+                                        border: isSelected ? '2px solid #16A34A' : '1px solid #BBF7D0',
+                                        borderRadius: '10px',
+                                        padding: '9px 12px',
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        justifyContent: 'space-between',
+                                        gap: '12px'
+                                      }}
+                                    >
+                                      <div style={{ flex: 1, minWidth: 0 }}>
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                          <strong style={{ fontSize: '0.86rem', color: '#14532D' }}>
+                                            {coupon.rewardTitle || coupon.title}
+                                          </strong>
+                                          <span style={{
+                                            fontSize: '0.70rem',
+                                            fontFamily: 'monospace',
+                                            background: '#F1F5F9',
+                                            color: '#475569',
+                                            padding: '1px 6px',
+                                            borderRadius: '6px',
+                                            fontWeight: 700
+                                          }}>
+                                            {coupon.voucherCode}
+                                          </span>
+                                          {coupon.isWelcomeCoupon && (
+                                            <span style={{ fontSize: '0.66rem', background: '#FFEDD5', color: '#C2410C', padding: '1px 5px', borderRadius: '4px', fontWeight: 800 }}>
+                                              Bienvenida 🎁
+                                            </span>
+                                          )}
+                                        </div>
+                                        {coupon.description && (
+                                          <div style={{ fontSize: '0.72rem', color: '#166534', marginTop: '2px' }}>
+                                            {coupon.description}
+                                          </div>
+                                        )}
+                                      </div>
+                                      <div>
+                                        {isSelected ? (
+                                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                            <span style={{ fontSize: '0.74rem', fontWeight: 900, color: '#15803D' }}>
+                                              ✓ Aplicado
+                                            </span>
+                                            <button
+                                              type="button"
+                                              onClick={() => setSelectedSaleCoupon(null)}
+                                              style={{
+                                                background: '#FEE2E2',
+                                                border: '1px solid #FCA5A5',
+                                                color: '#B91C1C',
+                                                padding: '4px 8px',
+                                                borderRadius: '8px',
+                                                fontSize: '0.72rem',
+                                                fontWeight: 800,
+                                                cursor: 'pointer'
+                                              }}
+                                            >
+                                              Quitar
+                                            </button>
+                                          </div>
+                                        ) : (
+                                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                            <button
+                                              type="button"
+                                              onClick={() => setSelectedSaleCoupon(coupon)}
+                                              className="btn"
+                                              style={{
+                                                background: '#16A34A',
+                                                color: '#FFFFFF',
+                                                border: 'none',
+                                                padding: '6px 10px',
+                                                borderRadius: '8px',
+                                                fontSize: '0.74rem',
+                                                fontWeight: 800,
+                                                cursor: 'pointer',
+                                                boxShadow: '0 2px 6px rgba(22, 163, 74, 0.25)'
+                                              }}
+                                            >
+                                              🛒 Usar con Venta
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => handleRedeemCouponWithoutSale(coupon)}
+                                              className="btn"
+                                              style={{
+                                                background: '#0F172A',
+                                                color: '#FFFFFF',
+                                                border: 'none',
+                                                padding: '6px 10px',
+                                                borderRadius: '8px',
+                                                fontSize: '0.74rem',
+                                                fontWeight: 800,
+                                                cursor: 'pointer'
+                                              }}
+                                              title="Canjear cupón directamente sin registrar monto de venta"
+                                            >
+                                              ⚡ Usar sin Venta
+                                            </button>
+                                          </div>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Estado informativo si no tiene solicitudes pendientes */}
+                          {identifiedClient && pendingRedemptionsForStore.length === 0 && !activeQrCreditUsd && clientAvailableCoupons.length === 0 && (
+                            <div style={{ fontSize: '0.78rem', color: 'var(--text-dim)', fontStyle: 'italic', marginTop: '8px' }}>
+                              ℹ️ El cliente no tiene cupones ni solicitudes pendientes en este local. Acumulará +1 sello al completar su compra.
+                            </div>
+                          )}
+
+                          {/* Panel activo cuando el cajero presiona "Habilitar Canje / Mostrar QR" */}
+                          {wantsApplyCoupon && !activeQrCreditUsd && (
+                            <div style={{
+                              background: '#FFFFFF',
+                              border: '1.5px dashed var(--c-primary)',
+                              borderRadius: 'var(--radius-sm)',
+                              padding: '16px',
+                              marginTop: '12px'
+                            }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                                <div style={{ fontWeight: 800, fontSize: '0.88rem', color: 'var(--c-primary)' }}>
+                                  📲 Canje de Premio o Acreditación por Mostrador
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => setWantsApplyCoupon(false)}
+                                  className="btn btn-outline"
+                                  style={{ padding: '3px 8px', fontSize: '0.72rem' }}
+                                >
+                                  Cerrar
+                                </button>
+                              </div>
+
+                              <p style={{ fontSize: '0.82rem', color: 'var(--text-main)', marginBottom: '14px', lineHeight: 1.45 }}>
+                                Pide al cliente que muestre su <strong>código QR personal</strong> desde su app <strong>fidely CLUB</strong> o que escanee el código QR de mostrador para acreditar su sello o canjear sus premios acumulados.
+                              </p>
+
+                              <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
+                                <button
+                                  type="button"
+                                  onClick={() => setShowStoreQrModal(true)}
+                                  className="btn btn-secondary"
+                                  style={{ padding: '8px 14px', fontSize: '0.82rem', display: 'flex', alignItems: 'center', gap: '6px' }}
+                                >
+                                  <QrCode size={16} />
+                                  <span>Mostrar QR de Mostrador en Grande</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setShowPosCameraScanner(true)}
+                                  className="btn btn-primary"
+                                  style={{ padding: '8px 14px', fontSize: '0.82rem', display: 'flex', alignItems: 'center', gap: '6px' }}
+                                >
+                                  <Camera size={16} />
+                                  <span>Escanear QR de Cliente con Cámara</span>
+                                </button>
+                              </div>
+
+                              {/* Lista de solicitudes entrantes de este cliente si las hay */}
+                              {pendingRedemptionsForStore.length > 0 && (
+                                <div style={{ marginTop: '14px', borderTop: '1px solid var(--border-subtle)', paddingTop: '12px' }}>
+                                  <div style={{ fontSize: '0.82rem', fontWeight: 800, color: '#15803D', marginBottom: '8px' }}>
+                                    🔔 Solicitudes de Cupón recibidas en mostrador:
+                                  </div>
+                                  {pendingRedemptionsForStore.map(req => (
+                                    <div key={req.id} style={{
+                                      background: '#F0FDF4',
+                                      border: '1.5px solid #86EFAC',
+                                      borderRadius: '8px',
+                                      padding: '10px 14px',
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'space-between',
+                                      gap: '10px',
+                                      marginBottom: '6px'
+                                    }}>
+                                      <div>
+                                        <strong style={{ fontSize: '0.9rem' }}>{req.clientName}</strong>
+                                        <div style={{ fontSize: '0.78rem', color: '#166534' }}>
+                                          Cupón: {req.rewardTitle} (-{req.pointsCost} pts = <strong>-US${req.nominalValueUsd?.toFixed(2)}</strong>)
+                                        </div>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleApprovePendingRedemption(req)}
+                                        className="btn btn-primary"
+                                        style={{ padding: '6px 12px', fontSize: '0.8rem' }}
+                                      >
+                                        ✓ Aprobar Cupón
+                                      </button>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Cupón ya aplicado con éxito */}
+                          {activeQrCreditUsd > 0 && (
+                            <div style={{
+                              background: '#F0FDF4',
+                              border: '2px solid #22C55E',
+                              borderRadius: 'var(--radius-sm)',
+                              padding: '12px 16px',
+                              marginTop: '10px',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: '12px',
+                              flexWrap: 'wrap'
+                            }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                <div style={{
+                                  width: '32px',
+                                  height: '32px',
+                                  borderRadius: '50%',
+                                  background: '#15803D',
+                                  color: '#FFFFFF',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  fontWeight: 800,
+                                  flexShrink: 0
+                                }}>
+                                  <Check size={18} strokeWidth={3} />
+                                </div>
+                                <div>
+                                  <div style={{ fontWeight: 800, fontSize: '0.92rem', color: '#14532D' }}>
+                                    ✓ Cupón de Descuento Aplicado: -US${activeQrCreditUsd.toFixed(2)}
+                                  </div>
+                                  <div style={{ fontSize: '0.74rem', color: '#166534' }}>
+                                    Descontado del saldo de recompensas del cliente por visitas anteriores.
+                                  </div>
+                                </div>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={handleCancelApprovedQrCredit}
+                                className="btn btn-outline"
+                                style={{
+                                  padding: '5px 10px',
+                                  fontSize: '0.72rem',
+                                  color: '#9F1239',
+                                  borderColor: '#FECDD3',
+                                  background: '#FFFFFF'
+                                }}
+                              >
+                                Quitar Cupón
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* 4. RESUMEN DE COBRO COMPACTO (Solo visible al ingresar monto o aplicar premio) */}
+                        {(rawAmount > 0 || activeQrCreditUsd > 0 || selectedSaleCoupon) && (
+                          <div style={{
+                            background: '#FAF7F5',
+                            border: '1px solid #EAE0DA',
+                            borderRadius: '16px',
+                            padding: '14px 16px',
+                            marginBottom: '16px',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '8px'
+                          }}>
+                            {(activeQrCreditUsd > 0 || activeCouponDiscountUsd > 0) && (
+                              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.82rem', color: '#15803D', fontWeight: 700 }}>
+                                <span>Descuento / Premio:</span>
+                                <span>-US${(activeQrCreditUsd + activeCouponDiscountUsd).toFixed(2)}</span>
+                              </div>
+                            )}
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
+                              <span style={{ fontSize: '0.88rem', fontWeight: 800, color: '#1C1917' }}>
+                                Total a Cobrar:
+                              </span>
+                              <div style={{ textAlign: 'right' }}>
+                                <span style={{ fontSize: '1.35rem', fontWeight: 900, color: '#70092B' }}>
+                                  US${netAmountUsd.toFixed(2)}
+                                </span>
+                                <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-muted)', marginLeft: '6px' }}>
+                                  ({netAmountVes.toFixed(2)} Bs)
+                                </span>
+                              </div>
+                            </div>
+                            <div style={{
+                              padding: '7px 12px',
+                              borderRadius: '10px',
+                              fontSize: '0.78rem',
+                              fontWeight: 800,
+                              background: isEligible ? '#E8F7EE' : '#F3ECE8',
+                              color: isEligible ? '#15803D' : '#78716C',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between'
+                            }}>
+                              <span>
+                                {isEligible ? '✓ +1 Sello acreditado en su tarjeta' : `Monto menor a US$${storeMinPurchase.toFixed(2)} (sin sello)`}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Action Buttons: Split Payment vs Fast Pay */}
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', marginTop: '4px' }}>
+                          <button
+                            type="submit"
+                            disabled={!identifiedClient || isDuplicateRef || rawAmount <= 0}
+                            className="btn btn-primary"
+                            style={{ flex: '1 1 200px' }}
+                          >
+                            <CheckCircle2 size={16} />
+                            <span>
+                              Cobrar ${netAmountUsd.toFixed(2)}{rawAmount >= storeMinPurchase ? ' (+1 Sello)' : ''}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={!identifiedClient || isDuplicateRef || rawAmount <= 0}
+                            onClick={() => {
+                              const initialMethod = currency === 'USD' ? 'cashUsd' : 'cashVes';
+                              setSelectedPaymentMethod(initialMethod);
+                              setMixedActiveMethods([initialMethod]);
+                              setPaymentBreakdown({
+                                cashUsd: initialMethod === 'cashUsd' ? netAmountUsd.toFixed(2) : '',
+                                cashVes: initialMethod === 'cashVes' ? netAmountVes.toFixed(2) : '',
+                                posDebitVes: '',
+                                pagoMovilVes: '',
+                                pagoMovilRef: '',
+                                zelleUsd: '',
+                                zelleRef: '',
+                                transferVes: '',
+                                transferRef: ''
+                              });
+                              setShowSplitPaymentModal(true);
+                            }}
+                            className="btn btn-secondary"
+                            style={{ flex: '1 1 160px' }}
+                          >
+                            <Wallet size={16} />
+                            <span>Cobro Mixto</span>
+                          </button>
+                        </div>
+                      </form>
+                    </div>
+
+                    {/* Quick Shift Recap in Right Column */}
+                    <div className="glass-panel" style={{ padding: '16px 20px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
+                        <span style={{ fontSize: '0.82rem', fontWeight: 800, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <ShieldCheck size={16} color="var(--c-primary)" />
+                          Actividad de Sucursal Hoy
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('SHIFT_SUMMARY')}
+                          className="hide-on-mobile"
+                          style={{ background: 'transparent', border: 'none', color: 'var(--c-primary)', fontSize: '0.74rem', fontWeight: 700, cursor: 'pointer', textDecoration: 'underline' }}
+                        >
+                          Ver Arqueo Completo →
+                        </button>
+                      </div>
+
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 90px), 1fr))', gap: '10px' }}>
+                        <div style={{ background: '#F8FAFC', padding: '10px 12px', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
+                          <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>Ventas Hoy</div>
+                          <div style={{ fontSize: '1rem', fontWeight: 800, color: 'var(--text-main)' }}>{purchases.length}</div>
+                        </div>
+                        <div style={{ background: '#F8FAFC', padding: '10px 12px', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
+                          <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>Total USD</div>
+                          <div style={{ fontSize: '1rem', fontWeight: 800, color: 'var(--c-primary)' }}>${shiftTotalUsd.toFixed(2)}</div>
+                        </div>
+                        <div style={{ background: '#F8FAFC', padding: '10px 12px', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
+                          <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>Sellos Entregados</div>
+                          <div style={{ fontSize: '1rem', fontWeight: 800, color: '#15803D' }}>+{shiftPointsIssued}</div>
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 </div>
               )}
 
-              {/* Grid: Formulario + Vista Previa Móvil */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: '24px' }}>
-                
-                {/* Formulario de Creación */}
-                <div className="glass-panel" style={{ padding: '24px', background: '#FFFFFF', borderRadius: '20px' }}>
-                  <h3 style={{ fontSize: '1.05rem', fontWeight: 800, margin: '0 0 16px', color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <Sparkles size={18} color="var(--c-primary)" />
-                    <span>Redactar Notificación</span>
-                  </h3>
-
-                  <form onSubmit={handlePublishPromotion} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                    
-                    {/* Tipo de Promoción */}
+              {/* MODULE 2: SOLICITUDES QR EN TIEMPO REAL */}
+              {activeTab === 'PENDING_REQUESTS' && (
+                <div style={{ maxWidth: '960px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '20px' }}>
+                  {/* Header */}
+                  <div className="glass-panel" style={{ padding: '20px 24px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '14px' }}>
                     <div>
-                      <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-main)', marginBottom: '6px' }}>
-                        Tipo de Anuncio
-                      </label>
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '8px' }}>
-                        {[
-                          { id: 'PROMO', label: '📢 Promo General' },
-                          { id: 'DOBLE_SELLO', label: '⭐ Doble Sello Hoy' },
-                          { id: 'DESCUENTO', label: '🏷️ Descuento Especial' },
-                          { id: 'NUEVO_PREMIO', label: '🎁 Nuevo Premio' },
-                        ].map((type) => (
-                          <button
-                            key={type.id}
-                            type="button"
-                            onClick={() => setPromoForm(prev => ({ ...prev, badgeType: type.id }))}
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '4px 12px', borderRadius: '20px', background: 'var(--c-secondary-soft)', color: 'var(--c-primary)', fontWeight: 800, fontSize: '0.75rem', marginBottom: '8px' }}>
+                        <Clock size={13} />
+                        <span>Cola en Tiempo Real • {safeStore.name}</span>
+                      </div>
+                      <h2 style={{ fontSize: '1.35rem', fontWeight: 800, color: 'var(--text-main)', margin: '0 0 4px' }}>
+                        Solicitudes QR de Sellos & Recompensas
+                      </h2>
+                      <p style={{ fontSize: '0.82rem', color: 'var(--text-muted)', margin: 0 }}>
+                        Cada vez que un cliente escanea el código QR de tu mostrador, su solicitud de sello aparece aquí para tu aprobación inmediata.
+                      </p>
+                    </div>
+
+                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('QR_DISPLAY')}
+                        className="btn btn-secondary"
+                        style={{ padding: '8px 14px', fontSize: '0.8rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                      >
+                        <QrCode size={15} />
+                        <span>Ver QR de Mostrador</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Pending Requests List */}
+                  {pendingRedemptionsForStore.length === 0 ? (
+                    <div className="glass-panel" style={{ padding: '40px 24px', textAlign: 'center' }}>
+                      <div style={{
+                        width: '64px',
+                        height: '64px',
+                        borderRadius: '50%',
+                        background: 'var(--c-secondary-soft)',
+                        color: 'var(--c-primary)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        margin: '0 auto 16px'
+                      }}>
+                        <CheckCircle2 size={32} />
+                      </div>
+                      <h3 style={{ fontSize: '1.1rem', fontWeight: 800, color: 'var(--text-main)', margin: '0 0 6px' }}>
+                        ¡Todo al día! No hay solicitudes pendientes
+                      </h3>
+                      <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', maxWidth: '420px', margin: '0 auto 20px', lineHeight: 1.5 }}>
+                        Cuando un cliente escanee el QR del mostrador con la app móvil de fidely CLUB, escucharás una alerta sonora y verás aquí su solicitud de sello.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('QR_DISPLAY')}
+                        className="btn btn-primary"
+                        style={{ padding: '10px 20px', fontSize: '0.84rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                      >
+                        <QrCode size={16} />
+                        <span>Mostrar Código QR a los Clientes</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                      <div style={{ fontSize: '0.88rem', fontWeight: 800, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <span style={{
+                          background: 'var(--c-primary)',
+                          color: '#FFFFFF',
+                          borderRadius: '12px',
+                          padding: '2px 8px',
+                          fontSize: '0.78rem'
+                        }}>
+                          {pendingRedemptionsForStore.length}
+                        </span>
+                        <span>Solicitud(es) esperando tu validación:</span>
+                      </div>
+
+                      {pendingRedemptionsForStore.map(req => {
+                        const reqClient = clients.find(c =>
+                          c.id === req.clientId ||
+                          (c.cedula && req.clientDocId && String(c.cedula).trim() === String(req.clientDocId).trim())
+                        );
+                        const clientCard = (reqClient?.loyaltyCards || []).find(c => isMatchStore(c.storeId, safeStore.id, c.storeName, safeStore.name));
+                        const currentStamps = clientCard ? Number(clientCard.currentStamps || 0) : Number(req.currentStamps || 0);
+                        const targetStamps = clientCard ? Number(clientCard.stampsTarget || safeStore.stampsTarget || 6) : Number(req.stampsTarget || safeStore.stampsTarget || 6);
+                        const isRewardClaim = req.type === 'STAMP_REWARD_CLAIM' ||
+                          req.isRewardClaim === true ||
+                          req.claimType === 'REWARD' ||
+                          (Boolean(req.rewardTitle) && !req.rewardTitle.includes('+1 Sello') && req.isStampRequest !== true && req.type !== 'STAMP_REQUEST');
+                        const isStamp = !isRewardClaim && (req.type === 'STAMP_REQUEST' || req.isStampRequest === true || req.rewardTitle?.includes('+1 Sello'));
+
+                        return (
+                          <div
+                            key={req.id}
+                            className="glass-panel"
                             style={{
-                              padding: '8px 10px',
-                              borderRadius: '10px',
-                              fontSize: '0.74rem',
-                              fontWeight: 800,
-                              cursor: 'pointer',
-                              border: promoForm.badgeType === type.id ? '2px solid var(--c-primary)' : '1px solid var(--border-subtle)',
-                              background: promoForm.badgeType === type.id ? 'var(--c-secondary-soft)' : '#FAF8F5',
-                              color: promoForm.badgeType === type.id ? 'var(--c-primary)' : 'var(--text-muted)',
-                              transition: 'all 0.15s ease'
+                              padding: '18px 20px',
+                              borderLeft: isRewardClaim ? '5px solid #16A34A' : '5px solid var(--c-primary)',
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              flexWrap: 'wrap',
+                              gap: '16px',
+                              background: isRewardClaim ? '#F0FDF4' : '#FFFFFF',
+                              boxShadow: '0 4px 14px rgba(0,0,0,0.04)'
                             }}
                           >
-                            {type.label}
-                          </button>
-                        ))}
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '14px', minWidth: '240px', flex: 1 }}>
+                              <div style={{
+                                width: '48px',
+                                height: '48px',
+                                borderRadius: '50%',
+                                background: isRewardClaim
+                                  ? 'linear-gradient(135deg, #16A34A 0%, #15803D 100%)'
+                                  : 'linear-gradient(135deg, var(--c-primary) 0%, #70092B 100%)',
+                                color: '#FFFFFF',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                fontWeight: 900,
+                                fontSize: isRewardClaim ? '1.4rem' : '1.05rem',
+                                flexShrink: 0
+                              }}>
+                                {isRewardClaim ? '🎁' : (req.clientName?.slice(0, 2).toUpperCase() || 'CL')}
+                              </div>
+
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                  <strong style={{ fontSize: '1rem', color: 'var(--text-main)' }}>{req.clientName}</strong>
+                                  {req.clientDocId && (
+                                    <span className="badge badge-accent" style={{ fontSize: '0.72rem' }}>
+                                      Doc: {req.clientDocId}
+                                    </span>
+                                  )}
+                                  {isRewardClaim && (
+                                    <span style={{ fontSize: '0.7rem', background: '#DCFCE7', color: '#166534', fontWeight: 800, padding: '2px 8px', borderRadius: '10px', border: '1px solid #86EFAC' }}>
+                                      CANJE DE PREMIO
+                                    </span>
+                                  )}
+                                  <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>
+                                    {req.dateGenerated || req.date || 'Hoy'}
+                                  </span>
+                                </div>
+
+                                {isRewardClaim ? (
+                                  <div>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.96rem', fontWeight: 900, color: '#15803D' }}>
+                                      <span>🎁 Premio a entregar:</span>
+                                      <span style={{ color: 'var(--c-primary)', textDecoration: 'underline' }}>{req.rewardTitle}</span>
+                                      {req.voucherCode && (
+                                        <span className="badge" style={{ fontSize: '0.7rem', background: '#FEF3C7', color: '#92400E' }}>
+                                          {req.voucherCode}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '3px' }}>
+                                      Costo: <strong>{req.stampsCost || targetStamps} sellos</strong> • Estado del socio en tu tienda: <strong>{currentStamps} sellos acumulados</strong>
+                                      <span style={{ color: '#15803D', fontWeight: 800, marginLeft: '6px' }}>
+                                        ✓ Al aprobar, entrégale el premio físico y se descontarán sus sellos.
+                                      </span>
+                                    </div>
+                                  </div>
+                                ) : isStamp ? (
+                                  <div>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.86rem', fontWeight: 800, color: '#15803D' }}>
+                                      <span>📍 Solicitud de Sello Digital (+1 Sello)</span>
+                                    </div>
+                                    <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '2px' }}>
+                                      Estado actual en tu tienda: <strong>{currentStamps} de {targetStamps} sellos</strong>
+                                      {currentStamps + 1 >= targetStamps ? (
+                                        <span style={{ color: '#B45309', fontWeight: 800, marginLeft: '6px' }}>
+                                          🎉 ¡Al aprobar completará su tarjeta!
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                    {/* Stamp visual dots */}
+                                    <div style={{ display: 'flex', gap: '5px', marginTop: '6px' }}>
+                                      {Array.from({ length: targetStamps }).map((_, sIdx) => {
+                                        const isFilled = sIdx < currentStamps;
+                                        const isNext = sIdx === currentStamps;
+                                        return (
+                                          <div
+                                            key={sIdx}
+                                            style={{
+                                              width: '20px',
+                                              height: '20px',
+                                              borderRadius: '50%',
+                                              background: isFilled ? 'var(--c-primary)' : isNext ? '#FEF3C7' : '#F3F4F6',
+                                              border: isNext ? '2px dashed #F59E0B' : '1px solid #E5E7EB',
+                                              display: 'flex',
+                                              alignItems: 'center',
+                                              justifyContent: 'center',
+                                              fontSize: '10px',
+                                              color: isFilled ? '#FFF' : '#92400E',
+                                              fontWeight: 800
+                                            }}
+                                            title={isFilled ? `Sello ${sIdx + 1}` : isNext ? 'Próximo sello a acreditar (+1)' : `Pendiente ${sIdx + 1}`}
+                                          >
+                                            {isFilled ? '✓' : isNext ? '+1' : sIdx + 1}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div>
+                                    <div style={{ fontSize: '0.86rem', fontWeight: 800, color: 'var(--c-primary)' }}>
+                                      🎁 Recompensa: {req.rewardTitle}
+                                    </div>
+                                    <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                                      Costo: {req.stampsCost || req.stampsRequired || 0} sellos
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+
+                            {/* Action Buttons */}
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (isRewardClaim) {
+                                    handleRejectStampRewardClaim(req);
+                                  } else if (isStamp) {
+                                    handleRejectStampRequest(req);
+                                  } else {
+                                    setSelectedPendingRedemption(req);
+                                    setShowRejectForm(true);
+                                  }
+                                }}
+                                className="btn btn-outline"
+                                style={{
+                                  padding: '9px 16px',
+                                  fontSize: '0.82rem',
+                                  color: 'var(--c-rose)',
+                                  borderColor: '#FECDD3'
+                                }}
+                              >
+                                ✕ Rechazar
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (isRewardClaim) {
+                                    handleApproveStampRewardClaim(req);
+                                  } else if (isStamp) {
+                                    handleApproveStampRequest(req);
+                                  } else {
+                                    handleApprovePendingRedemption(req);
+                                  }
+                                }}
+                                className="btn btn-accent"
+                                style={{
+                                  padding: '10px 20px',
+                                  fontSize: '0.88rem',
+                                  fontWeight: 900,
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '6px',
+                                  background: isRewardClaim ? '#16A34A' : undefined,
+                                  borderColor: isRewardClaim ? '#15803D' : undefined,
+                                  boxShadow: isRewardClaim
+                                    ? '0 4px 12px rgba(22, 163, 74, 0.3)'
+                                    : '0 4px 12px rgba(156, 56, 42, 0.2)'
+                                }}
+                              >
+                                <CheckCircle2 size={16} />
+                                <span>{isRewardClaim ? '🎁 Aprobar y Entregar Premio' : isStamp ? '✓ Aprobar Sello (+1)' : '✓ Aprobar Canje'}</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Approved Stamps & Redemptions History for Today */}
+                  {(() => {
+                    const approvedToday = redemptions
+                      .filter(r =>
+                        r.status === 'APROBADO' &&
+                        isMatchStore(r.storeId, safeStore.id, r.storeName, safeStore.name)
+                      )
+                      .sort((a, b) => {
+                        const dateA = String(a.approvedAt || a.dateUsed || a.date || '');
+                        const dateB = String(b.approvedAt || b.dateUsed || b.date || '');
+                        return dateB.localeCompare(dateA);
+                      })
+                      .slice(0, 5);
+
+                    if (approvedToday.length === 0) return null;
+
+                    return (
+                      <div className="glass-panel" style={{ padding: '20px' }}>
+                        <h4 style={{ fontSize: '0.92rem', fontWeight: 800, color: 'var(--text-main)', marginBottom: '14px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <Award size={16} color="var(--c-primary)" />
+                          <span>Sellos & Canjes Aprobados Recientes ({safeStore.name})</span>
+                        </h4>
+
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                          {approvedToday.map(appr => (
+                            <div
+                              key={appr.id}
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                padding: '10px 14px',
+                                background: '#F9FAFB',
+                                borderRadius: '10px',
+                                fontSize: '0.82rem'
+                              }}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                <div style={{
+                                  width: '24px',
+                                  height: '24px',
+                                  borderRadius: '50%',
+                                  background: '#DCFCE7',
+                                  color: '#15803D',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  fontWeight: 900,
+                                  fontSize: '12px'
+                                }}>
+                                  ✓
+                                </div>
+                                <div>
+                                  <span style={{ fontWeight: 700, color: 'var(--text-main)' }}>{appr.clientName}</span>
+                                  <span style={{ color: 'var(--text-dim)', marginLeft: '8px' }}>
+                                    {appr.approvedAt || appr.dateUsed || appr.date}
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div style={{ fontWeight: 800, color: '#15803D' }}>
+                                {(appr.type === 'STAMP_REWARD_CLAIM' || appr.isRewardClaim || (appr.rewardTitle && !appr.rewardTitle.includes('+1 Sello')))
+                                  ? `🎁 Premio Canjeado: ${appr.rewardTitle || 'Premio'}`
+                                  : `+1 Sello Digital Acreditado`}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
+
+
+              {/* MODULE 3: CATÁLOGO DE PRODUCTOS Y PRECIOS (Ocultado temporalmente) */}
+              {false && activeTab === 'PRODUCTS_CATALOG' && (
+                <div style={{ maxWidth: '1080px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '20px' }}>
+                  {/* Header Panel */}
+                  <div className="glass-panel" style={{ padding: '20px 24px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '14px' }}>
+                    <div>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '4px 12px', borderRadius: '20px', background: 'var(--c-secondary-soft)', color: 'var(--c-primary)', fontWeight: 800, fontSize: '0.75rem', marginBottom: '8px' }}>
+                        <Package size={13} />
+                        <span>Inventario & Lista de Precios • {safeStore.name}</span>
+                      </div>
+                      <h2 style={{ fontSize: '1.35rem', fontWeight: 800, color: 'var(--text-main)', margin: '0 0 4px' }}>
+                        Catálogo de Productos y Servicios
+                      </h2>
+                      <p style={{ fontSize: '0.82rem', color: 'var(--text-muted)', margin: 0 }}>
+                        Configura tus ítems, precios en USD/Bs y alícuota de IVA para agilizar las ventas en caja y el cálculo de sellos.
+                      </p>
+                    </div>
+
+                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingProduct(null);
+                          setProductForm({ code: '', name: '', category: 'Servicio', priceUsd: 10, taxType: 'GRAVABLE_16', isService: true, stock: 100 });
+                          setShowProductModal(true);
+                        }}
+                        className="btn btn-accent"
+                        style={{ padding: '10px 18px', fontSize: '0.84rem', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                      >
+                        <Plus size={16} />
+                        <span>+ Nuevo Producto / Servicio</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Stats & Search Bar */}
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '12px' }}>
+                    <div style={{ background: '#FFFFFF', padding: '14px 18px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)' }}>
+                      <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>
+                        Total Ítems en Catálogo
+                      </div>
+                      <div style={{ fontSize: '1.35rem', fontWeight: 900, color: 'var(--c-primary)', marginTop: '2px' }}>
+                        {storeProducts.length}
                       </div>
                     </div>
 
-                    {/* Título */}
-                    <div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
-                        <label style={{ fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-main)' }}>
-                          Título de la Notificación *
-                        </label>
-                        <span style={{ fontSize: '0.70rem', color: 'var(--text-muted)' }}>
-                          {promoForm.title.length}/60
-                        </span>
+                    <div style={{ background: '#FFFFFF', padding: '14px 18px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)' }}>
+                      <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>
+                        Tasa Oficial del Día (VES)
                       </div>
+                      <div style={{ fontSize: '1.35rem', fontWeight: 900, color: '#15803D', marginTop: '2px' }}>
+                        1 USD = Bs. {config.vesExchangeRate?.toFixed(2)}
+                      </div>
+                    </div>
+
+                    <div style={{ background: '#FFFFFF', padding: '14px 18px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <div>
+                        <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>
+                          Modo de Facturación
+                        </div>
+                        <div style={{ fontSize: '0.90rem', fontWeight: 800, color: 'var(--text-main)', marginTop: '2px' }}>
+                          {billingMode === 'ITEMS' ? '🛒 Por Ítems del Catálogo' : '💵 Monto Libre Rápido'}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBillingMode('ITEMS');
+                          setActiveTab('REGISTER_SALE');
+                        }}
+                        className="btn btn-secondary"
+                        style={{ padding: '6px 12px', fontSize: '0.74rem' }}
+                      >
+                        Ir a Cobrar
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Search & Filter */}
+                  <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
+                    <div style={{ position: 'relative', flex: '1 1 240px' }}>
+                      <Search size={16} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dim)' }} />
                       <input
                         type="text"
-                        maxLength={60}
-                        placeholder="Ej: ¡2x1 en cortes este fin de semana!"
-                        value={promoForm.title}
-                        onChange={(e) => setPromoForm(prev => ({ ...prev, title: e.target.value }))}
                         className="form-input"
-                        style={{ width: '100%', padding: '10px 14px', borderRadius: '12px', fontSize: '0.86rem' }}
-                        required
+                        placeholder="Buscar por nombre, código o categoría..."
+                        value={productSearch}
+                        onChange={(e) => setProductSearch(e.target.value)}
+                        style={{ paddingLeft: '36px' }}
                       />
-                    </div>
-
-                    {/* Mensaje */}
-                    <div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
-                        <label style={{ fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-main)' }}>
-                          Mensaje o Descripción *
-                        </label>
-                        <span style={{ fontSize: '0.70rem', color: 'var(--text-muted)' }}>
-                          {promoForm.message.length}/160
-                        </span>
-                      </div>
-                      <textarea
-                        rows={3}
-                        maxLength={160}
-                        placeholder="Ej: Visítanos hoy con tu tarjeta de sellos y duplica tus visitas en cualquier servicio de la casa."
-                        value={promoForm.message}
-                        onChange={(e) => setPromoForm(prev => ({ ...prev, message: e.target.value }))}
-                        className="form-input"
-                        style={{ width: '100%', padding: '10px 14px', borderRadius: '12px', fontSize: '0.84rem', resize: 'none' }}
-                        required
-                      />
-                    </div>
-
-                    {/* Imagen opcional */}
-                    <div>
-                      <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-main)', marginBottom: '6px' }}>
-                        URL de Imagen / Banner (Opcional)
-                      </label>
-                      <input
-                        type="url"
-                        placeholder="https://images.unsplash.com/... o enlace de tu foto"
-                        value={promoForm.imageUrl}
-                        onChange={(e) => setPromoForm(prev => ({ ...prev, imageUrl: e.target.value }))}
-                        className="form-input"
-                        style={{ width: '100%', padding: '10px 14px', borderRadius: '12px', fontSize: '0.84rem' }}
-                      />
-                    </div>
-
-                    
-                    
-                    {/* Límite de Personas a quien Enviar el Push */}
-                    <div style={{ background: '#FAF8F5', padding: '14px', borderRadius: '14px', border: '1px solid var(--border-subtle)' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                        <label style={{ fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <BellRing size={15} color="var(--c-primary)" />
-                          <span>Destinatarios de la Notificación Push</span>
-                        </label>
-                        <span style={{ fontSize: '0.70rem', color: promoForm.targetAudienceType === 'LIMITED' ? 'var(--c-primary)' : '#16A34A', fontWeight: 800 }}>
-                          {promoForm.targetAudienceType === 'LIMITED' ? `Máx. ${promoForm.maxRecipients} clientes` : `Todos (${clientsWithStoreCard.length})`}
-                        </span>
-                      </div>
-
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '8px', marginBottom: promoForm.targetAudienceType === 'LIMITED' ? '10px' : '0' }}>
+                      {productSearch && (
                         <button
-                          type="button"
-                          onClick={() => setPromoForm(prev => ({ ...prev, targetAudienceType: 'ALL' }))}
-                          style={{
-                            padding: '8px 10px',
-                            borderRadius: '10px',
-                            fontSize: '0.74rem',
-                            fontWeight: 800,
-                            cursor: 'pointer',
-                            border: promoForm.targetAudienceType !== 'LIMITED' ? '2px solid var(--c-primary)' : '1px solid var(--border-subtle)',
-                            background: promoForm.targetAudienceType !== 'LIMITED' ? 'var(--c-secondary-soft)' : '#FFFFFF',
-                            color: promoForm.targetAudienceType !== 'LIMITED' ? 'var(--c-primary)' : 'var(--text-muted)'
-                          }}
+                          onClick={() => setProductSearch('')}
+                          style={{ position: 'absolute', right: '10px', top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-dim)' }}
                         >
-                          👥 A todos mis fidelizados
+                          ✕
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => setPromoForm(prev => ({ ...prev, targetAudienceType: 'LIMITED' }))}
-                          style={{
-                            padding: '8px 10px',
-                            borderRadius: '10px',
-                            fontSize: '0.74rem',
-                            fontWeight: 800,
-                            cursor: 'pointer',
-                            border: promoForm.targetAudienceType === 'LIMITED' ? '2px solid var(--c-primary)' : '1px solid var(--border-subtle)',
-                            background: promoForm.targetAudienceType === 'LIMITED' ? 'var(--c-secondary-soft)' : '#FFFFFF',
-                            color: promoForm.targetAudienceType === 'LIMITED' ? 'var(--c-primary)' : 'var(--text-muted)'
-                          }}
-                        >
-                          🎯 Limitar personas
-                        </button>
-                      </div>
-
-                      {promoForm.targetAudienceType === 'LIMITED' && (
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', background: '#FFFFFF', padding: '8px 12px', borderRadius: '10px', border: '1px solid var(--border-subtle)' }}>
-                          <label style={{ fontSize: '0.74rem', fontWeight: 800, color: 'var(--text-main)', whiteSpace: 'nowrap' }}>
-                            Enviar push a máximo:
-                          </label>
-                          <input
-                            type="number"
-                            min="1"
-                            max={maxRecipientsCap > 0 ? Math.min(clientsWithStoreCard.length, maxRecipientsCap) : clientsWithStoreCard.length}
-                            value={promoForm.maxRecipients}
-                            onChange={(e) => setPromoForm(prev => ({ ...prev, maxRecipients: Math.max(1, parseInt(e.target.value, 10) || 1) }))}
-                            className="form-input"
-                            style={{ width: '80px', padding: '6px 10px', borderRadius: '8px', fontSize: '0.86rem', fontWeight: 900, textAlign: 'center' }}
-                          />
-                          <span style={{ fontSize: '0.70rem', color: 'var(--text-muted)' }}>
-                            personas de tu base ({clientsWithStoreCard.length} fidelizados)
-                          </span>
-                        </div>
-                      )}
-
-                      {maxRecipientsCap > 0 && (
-                        <div style={{ fontSize: '0.68rem', color: '#B45309', marginTop: '6px', fontWeight: 700 }}>
-                          🔒 Límite de la plataforma: máximo {maxRecipientsCap} destinatarios por envío.
-                        </div>
                       )}
                     </div>
+                  </div>
 
-                    {/* Disponibilidad y Límite de Cupos */}
-                    <div style={{ background: '#FAF8F5', padding: '14px', borderRadius: '14px', border: '1px solid var(--border-subtle)' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                        <label style={{ fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <Users size={15} color="var(--c-primary)" />
-                          <span>Límite de Personas / Cupos Disponibles</span>
-                        </label>
-                        <span style={{ fontSize: '0.70rem', color: promoForm.isUnlimited ? '#16A34A' : 'var(--text-muted)', fontWeight: 800 }}>
-                          {promoForm.isUnlimited ? '✨ Sin límite' : `${promoForm.totalStock} cupones máx.`}
-                        </span>
+                  {/* Products List / Table */}
+                  {storeProducts.length === 0 ? (
+                    <div className="glass-panel" style={{ padding: '48px 24px', textAlign: 'center', background: '#FFFFFF' }}>
+                      <div style={{
+                        width: '64px',
+                        height: '64px',
+                        borderRadius: '50%',
+                        background: 'var(--c-secondary-soft)',
+                        color: 'var(--c-primary)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        margin: '0 auto 16px'
+                      }}>
+                        <Package size={32} />
                       </div>
-
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '8px', marginBottom: promoForm.isUnlimited ? '0' : '10px' }}>
-                        <button
-                          type="button"
-                          onClick={() => setPromoForm(prev => ({ ...prev, isUnlimited: false }))}
-                          style={{
-                            padding: '8px 10px',
-                            borderRadius: '10px',
-                            fontSize: '0.74rem',
-                            fontWeight: 800,
-                            cursor: 'pointer',
-                            border: !promoForm.isUnlimited ? '2px solid var(--c-primary)' : '1px solid var(--border-subtle)',
-                            background: !promoForm.isUnlimited ? 'var(--c-secondary-soft)' : '#FFFFFF',
-                            color: !promoForm.isUnlimited ? 'var(--c-primary)' : 'var(--text-muted)',
-                            transition: 'all 0.15s ease'
-                          }}
-                        >
-                          👥 Con límite de cupos
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setPromoForm(prev => ({ ...prev, isUnlimited: true }))}
-                          style={{
-                            padding: '8px 10px',
-                            borderRadius: '10px',
-                            fontSize: '0.74rem',
-                            fontWeight: 800,
-                            cursor: 'pointer',
-                            border: promoForm.isUnlimited ? '2px solid var(--c-primary)' : '1px solid var(--border-subtle)',
-                            background: promoForm.isUnlimited ? 'var(--c-secondary-soft)' : '#FFFFFF',
-                            color: promoForm.isUnlimited ? 'var(--c-primary)' : 'var(--text-muted)',
-                            transition: 'all 0.15s ease'
-                          }}
-                        >
-                          ✨ Sin límite de personas
-                        </button>
-                      </div>
-
-                      {!promoForm.isUnlimited && (
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', background: '#FFFFFF', padding: '8px 12px', borderRadius: '10px', border: '1px solid var(--border-subtle)' }}>
-                          <label style={{ fontSize: '0.74rem', fontWeight: 800, color: 'var(--text-main)', whiteSpace: 'nowrap' }}>
-                            Cantidad total:
-                          </label>
-                          <input
-                            type="number"
-                            min="1"
-                            max="1000"
-                            value={promoForm.totalStock}
-                            onChange={(e) => setPromoForm(prev => ({ ...prev, totalStock: Math.max(1, parseInt(e.target.value, 10) || 1) }))}
-                            className="form-input"
-                            style={{ width: '80px', padding: '6px 10px', borderRadius: '8px', fontSize: '0.86rem', fontWeight: 900, textAlign: 'center' }}
-                            required={!promoForm.isUnlimited}
-                          />
-                          <span style={{ fontSize: '0.70rem', color: 'var(--text-muted)' }}>
-                            Se reducirá con cada cliente que lo tome hasta llegar a 0.
-                          </span>
-                        </div>
-                      )}
+                      <h3 style={{ fontSize: '1.15rem', fontWeight: 800, color: 'var(--text-main)', margin: '0 0 6px' }}>
+                        Tu catálogo de productos está vacío
+                      </h3>
+                      <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', maxWidth: '420px', margin: '0 auto 20px', lineHeight: 1.5 }}>
+                        Registra tus productos o servicios con su precio en dólares y tipo de IVA (16% o Exento) para facturar rápido en caja.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingProduct(null);
+                          setProductForm({ code: '', name: '', category: 'Servicio', priceUsd: 10, taxType: 'GRAVABLE_16', isService: true, stock: 100 });
+                          setShowProductModal(true);
+                        }}
+                        className="btn btn-primary"
+                        style={{ padding: '10px 20px', fontSize: '0.86rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                      >
+                        <Plus size={16} />
+                        <span>+ Crear Primer Producto / Servicio</span>
+                      </button>
                     </div>
-
-                    {/* Vigencia y Fecha Límite */}
-                    <div style={{ background: '#FAF8F5', padding: '14px', borderRadius: '14px', border: '1px solid var(--border-subtle)' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                        <label style={{ fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <Calendar size={15} color="var(--c-primary)" />
-                          <span>Vigencia del Cupón</span>
-                        </label>
+                  ) : (
+                    <div className="glass-panel" style={{ padding: '0', overflow: 'hidden', background: '#FFFFFF' }}>
+                      <div className="custom-table-container">
+                        <table className="custom-table" style={{ fontSize: '0.82rem' }}>
+                          <thead>
+                            <tr>
+                              <th>Código</th>
+                              <th>Producto / Servicio</th>
+                              <th>Categoría</th>
+                              <th>Precio USD</th>
+                              <th>Ref. Bolívares (VES)</th>
+                              <th>IVA Alícuota</th>
+                              <th style={{ textAlign: 'right' }}>Acciones</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {storeProducts
+                              .filter(p => !productSearch.trim() ||
+                                p.name.toLowerCase().includes(productSearch.toLowerCase()) ||
+                                (p.code && p.code.toLowerCase().includes(productSearch.toLowerCase())) ||
+                                (p.category && p.category.toLowerCase().includes(productSearch.toLowerCase()))
+                              )
+                              .map(p => {
+                                const pVes = ((parseFloat(p.priceUsd) || 0) * (config.vesExchangeRate || 1)).toFixed(2);
+                                return (
+                                  <tr key={p.id}>
+                                    <td>
+                                      <span style={{ fontFamily: 'monospace', fontWeight: 700, fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                                        {p.code || 'S/C'}
+                                      </span>
+                                    </td>
+                                    <td>
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                        <div style={{
+                                          width: '30px',
+                                          height: '30px',
+                                          borderRadius: '8px',
+                                          background: p.isService ? '#EEF2FF' : '#FEF3C7',
+                                          color: p.isService ? '#4F46E5' : '#D97706',
+                                          display: 'flex',
+                                          alignItems: 'center',
+                                          justifyContent: 'center',
+                                          fontSize: '13px',
+                                          flexShrink: 0
+                                        }}>
+                                          {p.isService ? '✂️' : '📦'}
+                                        </div>
+                                        <div>
+                                          <strong style={{ color: 'var(--text-main)', fontSize: '0.88rem' }}>{p.name}</strong>
+                                          <div style={{ fontSize: '0.70rem', color: 'var(--text-dim)' }}>
+                                            {p.isService ? 'Servicio' : `Stock: ${p.stock ?? 'N/A'}`}
+                                          </div>
+                                        </div>
+                                      </div>
+                                    </td>
+                                    <td>
+                                      <span className="badge badge-accent" style={{ fontSize: '0.72rem' }}>
+                                        {p.category || 'General'}
+                                      </span>
+                                    </td>
+                                    <td>
+                                      <strong style={{ color: 'var(--c-primary)', fontSize: '0.94rem' }}>
+                                        ${parseFloat(p.priceUsd || 0).toFixed(2)}
+                                      </strong>
+                                    </td>
+                                    <td>
+                                      <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>
+                                        Bs. {pVes}
+                                      </span>
+                                    </td>
+                                    <td>
+                                      <span style={{
+                                        fontSize: '0.70rem',
+                                        fontWeight: 800,
+                                        padding: '3px 8px',
+                                        borderRadius: '6px',
+                                        background: p.taxType === 'EXENTO_0' ? '#E0F2FE' : '#DCFCE7',
+                                        color: p.taxType === 'EXENTO_0' ? '#0369A1' : '#15803D'
+                                      }}>
+                                        {p.taxType === 'EXENTO_0' ? 'Exento (0%)' : 'Gravable (16%)'}
+                                      </span>
+                                    </td>
+                                    <td style={{ textAlign: 'right' }}>
+                                      <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center' }}>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleAddToCart(p)}
+                                          className="btn btn-secondary"
+                                          style={{ padding: '5px 10px', fontSize: '0.74rem' }}
+                                          title="Agregar a la factura actual"
+                                        >
+                                          <ShoppingCart size={13} />
+                                          <span style={{ marginLeft: '4px' }}>Cobrar</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setEditingProduct(p);
+                                            setProductForm({
+                                              code: p.code || '',
+                                              name: p.name || '',
+                                              category: p.category || 'Servicio',
+                                              priceUsd: p.priceUsd || 10,
+                                              taxType: p.taxType || 'GRAVABLE_16',
+                                              isService: Boolean(p.isService),
+                                              stock: p.stock ?? 100
+                                            });
+                                            setShowProductModal(true);
+                                          }}
+                                          className="btn btn-outline"
+                                          style={{ padding: '5px 8px', fontSize: '0.74rem' }}
+                                          title="Editar producto"
+                                        >
+                                          <Edit3 size={13} />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleDeleteProduct(p.id)}
+                                          className="btn btn-outline"
+                                          style={{ padding: '5px 8px', fontSize: '0.74rem', color: 'var(--c-rose)', borderColor: '#FECDD3' }}
+                                          title="Eliminar producto"
+                                        >
+                                          <Trash2 size={13} />
+                                        </button>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                          </tbody>
+                        </table>
                       </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '8px', marginBottom: '10px' }}>
-                        <button
-                          type="button"
-                          onClick={() => setPromoForm(prev => ({ ...prev, validityType: 'UNTIL_DATE' }))}
-                          style={{
-                            padding: '8px 10px',
-                            borderRadius: '10px',
-                            fontSize: '0.74rem',
-                            fontWeight: 800,
-                            cursor: 'pointer',
-                            border: promoForm.validityType === 'UNTIL_DATE' ? '2px solid var(--c-primary)' : '1px solid var(--border-subtle)',
-                            background: promoForm.validityType === 'UNTIL_DATE' ? 'var(--c-secondary-soft)' : '#FFFFFF',
-                            color: promoForm.validityType === 'UNTIL_DATE' ? 'var(--c-primary)' : 'var(--text-muted)',
-                            transition: 'all 0.15s ease'
-                          }}
-                        >
-                          📅 Válido hasta la fecha
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setPromoForm(prev => ({ ...prev, validityType: 'SINGLE_DAY' }))}
-                          style={{
-                            padding: '8px 10px',
-                            borderRadius: '10px',
-                            fontSize: '0.74rem',
-                            fontWeight: 800,
-                            cursor: 'pointer',
-                            border: promoForm.validityType === 'SINGLE_DAY' ? '2px solid var(--c-primary)' : '1px solid var(--border-subtle)',
-                            background: promoForm.validityType === 'SINGLE_DAY' ? 'var(--c-secondary-soft)' : '#FFFFFF',
-                            color: promoForm.validityType === 'SINGLE_DAY' ? 'var(--c-primary)' : 'var(--text-muted)',
-                            transition: 'all 0.15s ease'
-                          }}
-                        >
-                          ⚡ Solo por el día
-                        </button>
-                      </div>
-
+              {/* MODULE 5: ARQUEO Y CIERRE DE TURNO */}
+              {activeTab === 'SHIFT_SUMMARY' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+                  {/* Turno Header Card */}
+                  <div className="glass-panel" style={{ padding: '22px 24px', background: 'linear-gradient(135deg, #F8FAFC 0%, #FFFFFF 100%)' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '16px' }}>
                       <div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
+                          <span className="badge badge-accent" style={{ fontWeight: 800 }}>TURNO EN CURSO</span>
+                          <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                            Fecha: <strong>{todayDateStr}</strong>
+                          </span>
+                        </div>
+                        <h2 style={{ fontSize: '1.35rem', fontWeight: 800, color: 'var(--text-main)', margin: '0 0 4px' }}>
+                          Cierre y Arqueo de Caja • {safeStore.name}
+                        </h2>
+                        <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', margin: 0 }}>
+                          Cajero responsable: <strong style={{ color: 'var(--text-main)' }}>{cashierDisplayName}</strong> • Sede: {safeStore.city || 'Central'}
+                        </p>
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          onClick={() => window.print()}
+                          className="btn btn-secondary"
+                          style={{ padding: '9px 16px', fontSize: '0.82rem', display: 'inline-flex', alignItems: 'center', gap: '7px' }}
+                        >
+                          <Printer size={15} />
+                          <span>Imprimir Arqueo</span>
+                        </button>
+
+                        {onLogout && (
+                          <button
+                            type="button"
+                            onClick={onLogout}
+                            className="btn btn-outline"
+                            style={{ padding: '9px 16px', fontSize: '0.82rem', color: 'var(--c-rose)', borderColor: '#FECDD3', display: 'inline-flex', alignItems: 'center', gap: '7px' }}
+                          >
+                            <LogOut size={15} />
+                            <span>Cerrar Turno</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 4 Key Metric Cards */}
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '14px' }}>
+                    <div className="glass-panel" style={{ padding: '18px 20px', background: '#FFFFFF' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                        <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>
+                          Ventas Procesadas
+                        </span>
+                        <span style={{ width: '32px', height: '32px', borderRadius: '8px', background: 'var(--c-secondary-soft)', color: 'var(--c-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                          <Receipt size={17} />
+                        </span>
+                      </div>
+                      <div style={{ fontSize: '1.65rem', fontWeight: 900, color: 'var(--text-main)', lineHeight: 1.1 }}>
+                        {validStorePurchases.length}
+                      </div>
+                      <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '6px' }}>
+                        {shiftUniqueClientsCount} clientes únicos fidelizados
+                      </div>
+                    </div>
+
+                    <div className="glass-panel" style={{ padding: '18px 20px', background: '#FFFFFF' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                        <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>
+                          Total Facturado USD
+                        </span>
+                        <span style={{ width: '32px', height: '32px', borderRadius: '8px', background: '#FEF3C7', color: '#B45309', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                          <DollarSign size={17} />
+                        </span>
+                      </div>
+                      <div style={{ fontSize: '1.65rem', fontWeight: 900, color: 'var(--c-primary)', lineHeight: 1.1 }}>
+                        ${shiftTotalUsd.toFixed(2)}
+                      </div>
+                      <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '6px' }}>
+                        ≈ Bs. {shiftTotalVes.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </div>
+                    </div>
+
+                    <div className="glass-panel" style={{ padding: '18px 20px', background: '#FFFFFF' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                        <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>
+                          Sellos & Canjes
+                        </span>
+                        <span style={{ width: '32px', height: '32px', borderRadius: '8px', background: '#DCFCE7', color: '#15803D', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                          <Sparkles size={17} />
+                        </span>
+                      </div>
+                      <div style={{ fontSize: '1.65rem', fontWeight: 900, color: '#15803D', lineHeight: 1.1 }}>
+                        {storeReportMetrics.rewardsClaimedCount} <span style={{ fontSize: '0.9rem', fontWeight: 700 }}>canjes</span>
+                      </div>
+                      <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '6px' }}>
+                        {storeReportMetrics.stampsCount} sellos acreditados en local
+                      </div>
+                    </div>
+
+                    <div className="glass-panel" style={{ padding: '18px 20px', background: '#FFFFFF' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                        <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>
+                          Tasa BCV del Turno
+                        </span>
+                        <span style={{ width: '32px', height: '32px', borderRadius: '8px', background: '#F8FAFC', color: 'var(--c-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                          <RefreshCw size={16} className={isFetchingRate ? 'spin-icon' : ''} />
+                        </span>
+                      </div>
+                      <div style={{ fontSize: '1.4rem', fontWeight: 900, color: 'var(--text-main)', lineHeight: 1.1 }}>
+                        {config.vesExchangeRate} <span style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--text-muted)' }}>VES/USD</span>
+                      </div>
+                      <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '6px' }}>
+                        {dolarRateInfo?.isFallback ? 'Tasa referencial' : 'Oficial Banco Central'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Gráficas de Ventas, Canjes y Retención */}
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 300px), 1fr))', gap: '16px' }}>
+                    <BarChartCard
+                      title="Ventas ($) y Canjes — Últimos 7 días"
+                      subtitle="Comparativa diaria de facturación USD frente a sellos/canjes"
+                      data={storeReportMetrics.barData}
+                      primaryLabel="Ventas USD"
+                      secondaryLabel="Sellos / Canjes"
+                      showSecondary={true}
+                      formatValue={(v) => `$${Number(v).toFixed(0)}`}
+                    />
+
+                    <DonutBreakdownCard
+                      title="Actividad y Retención de Clientes"
+                      subtitle="Sellos vs. premios canjeados y clientes recurrentes sin volver"
+                      centerLabel="Registros"
+                      segments={[
+                        { label: 'Sellos acreditados', value: storeReportMetrics.stampsCount, color: '#70092B' },
+                        { label: 'Premios canjeados', value: storeReportMetrics.rewardsClaimedCount, color: '#F5B700' },
+                        { label: 'Recurrentes sin venir (≥10d)', value: storeReportMetrics.absentRecurrent.length, color: '#EF4444' }
+                      ]}
+                    />
+                  </div>
+
+                  {/* Clientes Recurrentes que no han venido */}
+                  <div className="glass-panel" style={{ padding: '20px 22px', background: '#FFFFFF' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '12px' }}>
+                      <div>
+                        <h3 style={{ fontSize: '0.98rem', fontWeight: 800, margin: '0 0 2px', color: 'var(--text-main)' }}>
+                          Clientes Recurrentes que no han venido (≥10 días)
+                        </h3>
+                        <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', margin: 0 }}>
+                          Clientes frecuentes de este local que llevan tiempo sin registrar visita ni sello.
+                        </p>
+                      </div>
+                      <span className="badge" style={{ background: storeReportMetrics.absentRecurrent.length > 0 ? '#FEE2E2' : '#DCFCE7', color: storeReportMetrics.absentRecurrent.length > 0 ? '#991B1B' : '#15803D', fontWeight: 800 }}>
+                        {storeReportMetrics.absentRecurrent.length} por reactivar
+                      </span>
+                    </div>
+
+                    {storeReportMetrics.absentRecurrent.length === 0 ? (
+                      <div style={{ padding: '18px', textAlign: 'center', fontSize: '0.80rem', color: 'var(--text-muted)', background: 'var(--bg-surface-soft, #FDF7F9)', borderRadius: '10px' }}>
+                        ¡Excelente! No tienes clientes recurrentes ausentes por más de 10 días.
+                      </div>
+                    ) : (
+                      <div className="custom-table-container">
+                        <table className="custom-table">
+                          <thead>
+                            <tr>
+                              <th>Cliente</th>
+                              <th>Visitas</th>
+                              <th>Consumo Acum.</th>
+                              <th>Última Visita</th>
+                              <th>Ausencia</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {storeReportMetrics.absentRecurrent.slice(0, 8).map((c) => (
+                              <tr key={c.id}>
+                                <td style={{ fontWeight: 700 }}>{c.name}</td>
+                                <td>{c.visits}</td>
+                                <td style={{ fontWeight: 700, color: 'var(--c-primary)' }}>${c.totalSpentUsd.toFixed(2)}</td>
+                                <td style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>{c.lastVisitDate}</td>
+                                <td>
+                                  <span style={{ fontSize: '0.72rem', fontWeight: 800, padding: '3px 8px', borderRadius: '99px', background: '#FEE2E2', color: '#991B1B' }}>
+                                    {c.daysAbsent} días
+                                  </span>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Today's Sales Table with Live Search */}
+                  <div className="glass-panel" style={{ padding: '22px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '12px' }}>
+                      <div>
+                        <h3 style={{ fontSize: '1.05rem', fontWeight: 800, margin: '0 0 3px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <Receipt size={17} color="var(--c-primary)" />
+                          Detalle de Facturas & Ventas del Turno
+                        </h3>
+                        <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: 0 }}>
+                          Mostrando {filteredShiftPurchases.length} de {safeStorePurchases.length} operaciones registradas
+                        </p>
+                      </div>
+
+                      <div style={{ position: 'relative', width: '280px', maxWidth: '100%' }}>
+                        <Search size={15} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dim)' }} />
                         <input
-                          type="date"
-                          min={new Date().toISOString().slice(0, 10)}
-                          value={promoForm.validityDate}
-                          onChange={(e) => setPromoForm(prev => ({ ...prev, validityDate: e.target.value }))}
-                          className="form-input"
-                          style={{ width: '100%', padding: '9px 12px', borderRadius: '10px', fontSize: '0.84rem', fontWeight: 800, background: '#FFFFFF' }}
-                          required
+                          type="text"
+                          value={shiftSearchQuery}
+                          onChange={(e) => setShiftSearchQuery(e.target.value)}
+                          placeholder="Buscar por cliente o factura..."
+                          style={{
+                            width: '100%',
+                            padding: '8px 12px 8px 34px',
+                            fontSize: '0.82rem',
+                            borderRadius: 'var(--radius-sm)',
+                            border: '1px solid var(--border-subtle)',
+                            outline: 'none',
+                            background: '#F8FAFC'
+                          }}
                         />
                       </div>
                     </div>
 
-                    {/* Botón de Enviar */}
-                    <button
-                      type="submit"
-                      disabled={isSendingPromo || isMonthlyLimitReached || !promoForm.title.trim() || !promoForm.message.trim()}
-                      className="btn btn-primary"
-                      style={{
-                        marginTop: '8px',
-                        width: '100%',
-                        padding: '13px 18px',
-                        fontSize: '0.90rem',
-                        fontWeight: 900,
-                        borderRadius: '14px',
+                    {filteredShiftPurchases.length === 0 ? (
+                      <div style={{ padding: '36px 20px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+                        {shiftSearchQuery ? 'No se encontraron facturas con ese criterio de búsqueda.' : 'Aún no hay compras registradas en este turno.'}
+                      </div>
+                    ) : (
+                      <div className="custom-table-container">
+                        <table className="custom-table">
+                          <thead>
+                            <tr>
+                              <th>Factura / Ref</th>
+                              <th>Cliente</th>
+                              <th>Fecha / Hora</th>
+                              <th>Monto USD</th>
+                              <th>Monto VES</th>
+                              <th>Puntos</th>
+                              <th>Estado</th>
+                              <th>Acciones</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {filteredShiftPurchases.map(p => {
+                              const amt = p.netAmountUsd || p.amountUsd;
+                              const vesAmt = amt * config.vesExchangeRate;
+                              return (
+                                <tr key={p.id}>
+                                  <td><strong>{p.reference}</strong></td>
+                                  <td>{p.clientName}</td>
+                                  <td style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>{p.date}</td>
+                                  <td><strong style={{ color: 'var(--c-primary)' }}>${amt.toFixed(2)}</strong></td>
+                                  <td style={{ fontSize: '0.82rem' }}>Bs. {vesAmt.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                                  <td>
+                                    <span className="badge badge-accent">+{p.pointsEarned} pts</span>
+                                  </td>
+                                  <td>
+                                    <span className={`badge ${p.status === 'VALIDADA' ? 'badge-emerald' :
+                                        p.status === 'DEVUELTA' ? 'badge-rose' : 'badge-primary'
+                                      }`}>
+                                      {p.status}
+                                    </span>
+                                  </td>
+                                  <td>
+                                    <button
+                                      type="button"
+                                      onClick={() => setCompletedTicket({
+                                        reference: p.reference,
+                                        storeName: safeStore.name,
+                                        clientName: p.clientName,
+                                        amountUsd: p.amountUsd,
+                                        discountUsd: p.discountUsd || 0,
+                                        netAmountUsd: amt,
+                                        pointsEarned: p.pointsEarned,
+                                        date: p.date
+                                      })}
+                                      className="btn btn-secondary"
+                                      style={{ padding: '4px 8px', fontSize: '0.74rem', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                                      title="Reimprimir o ver ticket"
+                                    >
+                                      <Receipt size={12} />
+                                      <span>Ticket</span>
+                                    </button>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* MODULE: DIFUSIÓN Y PROMOCIONES PUSH A CLIENTES FIDELIZADOS */}
+              {activeTab === 'PROMOTIONS' && (
+                <div style={{ maxWidth: '980px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '24px' }}>
+
+                  {/* Audience Banner */}
+                  <div className="glass-panel" style={{
+                    background: 'linear-gradient(135deg, #1E293B 0%, #0F172A 100%)',
+                    color: '#FFFFFF',
+                    padding: '24px 28px',
+                    borderRadius: '24px',
+                    border: '1px solid rgba(255,255,255,0.12)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: '16px'
+                  }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
+                      <div style={{
+                        width: '54px',
+                        height: '54px',
+                        borderRadius: '16px',
+                        background: '#70092B',
+                        border: '1.5px solid #F5B700',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        gap: '8px',
-                        background: isMonthlyLimitReached
-                          ? '#94A3B8'
-                          : 'linear-gradient(135deg, #15803D 0%, #16A34A 100%)',
-                        border: 'none',
-                        boxShadow: isMonthlyLimitReached ? 'none' : '0 4px 14px rgba(22, 163, 74, 0.3)',
-                        opacity: isSendingPromo || isMonthlyLimitReached ? 0.75 : 1,
-                        cursor: isMonthlyLimitReached ? 'not-allowed' : (isSendingPromo ? 'wait' : 'pointer')
-                      }}
-                    >
-                      <Send size={16} />
-                      <span>
-                        {isSendingPromo
-                          ? 'Disparando Cloud Function...'
-                          : (isMonthlyLimitReached
-                              ? '⛔ Límite mensual de envíos push alcanzado'
-                              : `Enviar Push a mis ${promoForm.targetAudienceType === 'LIMITED' ? Math.min(promoForm.maxRecipients, clientsWithStoreCard.length) : clientsWithStoreCard.length} Clientes`)}
-                      </span>
-                    </button>
-                  </form>
-                </div>
-
-                {/* Vista Previa Móvil (Smartphone Notification Mockup) */}
-                <div className="glass-panel" style={{ padding: '24px', background: '#FFFFFF', borderRadius: '20px', display: 'flex', flexDirection: 'column' }}>
-                  <h3 style={{ fontSize: '1.05rem', fontWeight: 800, margin: '0 0 16px', color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <Eye size={18} color="var(--c-primary)" />
-                    <span>Vista Previa en el Celular del Cliente</span>
-                  </h3>
-
-                  <div style={{
-                    flex: 1,
-                    background: '#0F172A',
-                    borderRadius: '24px',
-                    padding: '24px 16px',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    alignItems: 'center',
-                    boxShadow: 'inset 0 2px 10px rgba(0,0,0,0.5)',
-                    border: '4px solid #334155'
-                  }}>
-                    {/* Phone Status Bar */}
-                    <div style={{ width: '100%', display: 'flex', justifyContent: 'space-between', color: '#94A3B8', fontSize: '0.68rem', fontWeight: 700, marginBottom: '20px', padding: '0 8px' }}>
-                      <span>9:41</span>
-                      <div style={{ display: 'flex', gap: '6px' }}>
-                        <span>5G</span>
-                        <span>100%</span>
+                        boxShadow: '0 4px 14px rgba(112, 9, 43, 0.3)'
+                      }}>
+                        <Megaphone size={26} color="#FFFFFF" />
                       </div>
-                    </div>
-
-                    {/* Push Notification Card */}
-                    <div style={{
-                      width: '100%',
-                      maxWidth: '320px',
-                      background: 'rgba(255, 255, 255, 0.95)',
-                      backdropFilter: 'blur(10px)',
-                      borderRadius: '16px',
-                      padding: '12px 14px',
-                      boxShadow: '0 8px 24px rgba(0,0,0,0.3)',
-                      border: '1px solid rgba(255,255,255,0.4)',
-                      animation: 'fadeIn 0.2s ease'
-                    }}>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <div style={{
-                            width: '20px',
-                            height: '20px',
-                            borderRadius: '5px',
-                            background: 'var(--c-primary)',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            color: '#FFFFFF',
-                            fontSize: '0.62rem',
-                            fontWeight: 900
+                      <div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
+                          <h2 style={{ fontSize: '1.30rem', fontWeight: 900, margin: 0, color: '#FFFFFF' }}>
+                            Promociones Push a tus Clientes
+                          </h2>
+                          <span style={{
+                            fontSize: '0.66rem',
+                            fontWeight: 800,
+                            padding: '3px 8px',
+                            borderRadius: '999px',
+                            background: '#22C55E',
+                            color: '#FFFFFF'
                           }}>
-                            FC
-                          </div>
-                          <span style={{ fontSize: '0.72rem', fontWeight: 800, color: '#0F172A' }}>
-                            {currentStoreObj.name}
+                            Segmentación Exclusiva
                           </span>
                         </div>
-                        <span style={{ fontSize: '0.62rem', color: '#64748B' }}>Ahora</span>
+                        <p style={{ fontSize: '0.84rem', color: '#94A3B8', margin: 0 }}>
+                          Envía anuncios, ofertas y avisos de sellos dobles. Llegará <strong>exclusivamente</strong> a los clientes que tienen tu tarjeta de sellos.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+                      {/* Clientes Fidelizados */}
+                      <div style={{
+                        background: 'rgba(255,255,255,0.08)',
+                        border: '1px solid rgba(255,255,255,0.15)',
+                        padding: '12px 20px',
+                        borderRadius: '16px',
+                        textAlign: 'center',
+                        minWidth: '120px'
+                      }}>
+                        <div style={{ fontSize: '1.8rem', fontWeight: 900, color: '#F8FAFC', lineHeight: 1 }}>
+                          {clientsWithStoreCard.length}
+                        </div>
+                        <div style={{ fontSize: '0.72rem', color: '#94A3B8', fontWeight: 700, marginTop: '4px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                          Clientes Fidelizados
+                        </div>
                       </div>
 
-                      <div style={{ fontWeight: 800, fontSize: '0.84rem', color: '#0F172A', marginBottom: '3px' }}>
-                        {promoForm.title.trim() || '📢 ¡Promoción especial en tienda!'}
+                      {/* Cupo Push Mensual */}
+                      <div style={{
+                        background: isMonthlyLimitReached ? 'rgba(239, 68, 68, 0.15)' : 'rgba(255,255,255,0.08)',
+                        border: isMonthlyLimitReached ? '1.5px solid #EF4444' : '1px solid rgba(255,255,255,0.15)',
+                        padding: '12px 20px',
+                        borderRadius: '16px',
+                        textAlign: 'center',
+                        minWidth: '130px'
+                      }}>
+                        <div style={{ fontSize: '1.8rem', fontWeight: 900, color: isMonthlyLimitReached ? '#FCA5A5' : '#F8FAFC', lineHeight: 1 }}>
+                          {currentMonthPushesCount} <span style={{ fontSize: '0.9rem', color: '#94A3B8', fontWeight: 700 }}>/ {monthlyLimit > 0 ? monthlyLimit : '∞'}</span>
+                        </div>
+                        <div style={{ fontSize: '0.72rem', color: isMonthlyLimitReached ? '#FCA5A5' : '#94A3B8', fontWeight: 700, marginTop: '4px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                          {isMonthlyLimitReached ? '⛔ Límite Mensual' : 'Envíos este Mes'}
+                        </div>
                       </div>
+                    </div>
+                  </div>
 
-                      <div style={{ fontSize: '0.76rem', color: '#334155', lineHeight: 1.35, marginBottom: promoForm.imageUrl ? '8px' : '0' }}>
-                        {promoForm.message.trim() || 'Presenta tu tarjeta de fidelización en caja para aprovechar esta oferta exclusiva para clientes aliados.'}
+                  {/* Alerta de Límite Mensual Alcanzado si aplica */}
+                  {isMonthlyLimitReached && (
+                    <div style={{
+                      background: '#FEF2F2',
+                      border: '1.5px solid #FCA5A5',
+                      padding: '14px 18px',
+                      borderRadius: '16px',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '12px'
+                    }}>
+                      <AlertCircle size={22} color="#DC2626" style={{ flexShrink: 0 }} />
+                      <div style={{ fontSize: '0.82rem', color: '#991B1B', lineHeight: 1.45 }}>
+                        <strong>Límite mensual de difusiones push alcanzado:</strong> Tu local ha utilizado los <strong>{monthlyLimit}</strong> envíos permitidos para este mes calendario según las políticas comerciales configuradas por la administración. Podrás volver a enviar notificaciones push a partir del 1° del próximo mes.
                       </div>
+                    </div>
+                  )}
 
-                      {promoForm.imageUrl && (
-                        <div style={{ width: '100%', height: '110px', borderRadius: '10px', overflow: 'hidden', marginTop: '6px' }}>
-                          <img
-                            src={promoForm.imageUrl}
-                            alt="Banner promo"
-                            style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                            onError={(e) => { e.target.style.display = 'none'; }}
+                  {/* Grid: Formulario + Vista Previa Móvil */}
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: '24px' }}>
+
+                    {/* Formulario de Creación */}
+                    <div className="glass-panel" style={{ padding: '24px', background: '#FFFFFF', borderRadius: '20px' }}>
+                      <h3 style={{ fontSize: '1.05rem', fontWeight: 800, margin: '0 0 16px', color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <Sparkles size={18} color="var(--c-primary)" />
+                        <span>Redactar Notificación</span>
+                      </h3>
+
+                      <form onSubmit={handlePublishPromotion} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+
+                        {/* Tipo de Promoción */}
+                        <div>
+                          <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-main)', marginBottom: '6px' }}>
+                            Tipo de Anuncio
+                          </label>
+                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '8px' }}>
+                            {[
+                              { id: 'PROMO', label: '📢 Promo General' },
+                              { id: 'DOBLE_SELLO', label: '⭐ Doble Sello Hoy' },
+                              { id: 'DESCUENTO', label: '🏷️ Descuento Especial' },
+                              { id: 'NUEVO_PREMIO', label: '🎁 Nuevo Premio' },
+                            ].map((type) => (
+                              <button
+                                key={type.id}
+                                type="button"
+                                onClick={() => setPromoForm(prev => ({ ...prev, badgeType: type.id }))}
+                                className={`btn btn-sm ${promoForm.badgeType === type.id ? 'btn-primary' : 'btn-secondary'}`}
+                              >
+                                {type.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        {/* Título */}
+                        <div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
+                            <label style={{ fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-main)' }}>
+                              Título de la Notificación *
+                            </label>
+                            <span style={{ fontSize: '0.70rem', color: 'var(--text-muted)' }}>
+                              {promoForm.title.length}/60
+                            </span>
+                          </div>
+                          <input
+                            type="text"
+                            maxLength={60}
+                            placeholder="Ej: ¡2x1 en cortes este fin de semana!"
+                            value={promoForm.title}
+                            onChange={(e) => setPromoForm(prev => ({ ...prev, title: e.target.value }))}
+                            className="form-input"
+                            style={{ width: '100%', padding: '10px 14px', borderRadius: '12px', fontSize: '0.86rem' }}
+                            required
                           />
                         </div>
-                      )}
-                      {/* Badge de Cupo y Vigencia en la Notificación */}
+
+                        {/* Mensaje */}
+                        <div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
+                            <label style={{ fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-main)' }}>
+                              Mensaje o Descripción *
+                            </label>
+                            <span style={{ fontSize: '0.70rem', color: 'var(--text-muted)' }}>
+                              {promoForm.message.length}/160
+                            </span>
+                          </div>
+                          <textarea
+                            rows={3}
+                            maxLength={160}
+                            placeholder="Ej: Visítanos hoy con tu tarjeta de sellos y duplica tus visitas en cualquier servicio de la casa."
+                            value={promoForm.message}
+                            onChange={(e) => setPromoForm(prev => ({ ...prev, message: e.target.value }))}
+                            className="form-input"
+                            style={{ width: '100%', padding: '10px 14px', borderRadius: '12px', fontSize: '0.84rem', resize: 'none' }}
+                            required
+                          />
+                        </div>
+
+                        {/* Imagen opcional */}
+                        <div>
+                          <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-main)', marginBottom: '6px' }}>
+                            URL de Imagen / Banner (Opcional)
+                          </label>
+                          <input
+                            type="url"
+                            placeholder="https://images.unsplash.com/... o enlace de tu foto"
+                            value={promoForm.imageUrl}
+                            onChange={(e) => setPromoForm(prev => ({ ...prev, imageUrl: e.target.value }))}
+                            className="form-input"
+                            style={{ width: '100%', padding: '10px 14px', borderRadius: '12px', fontSize: '0.84rem' }}
+                          />
+                        </div>
+
+
+
+                        {/* Límite de Personas a quien Enviar el Push */}
+                        <div style={{ background: '#F8FAFC', padding: '14px', borderRadius: '14px', border: '1px solid var(--border-subtle)' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                            <label style={{ fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                              <BellRing size={15} color="var(--c-primary)" />
+                              <span>Destinatarios de la Notificación Push</span>
+                            </label>
+                            <span style={{ fontSize: '0.70rem', color: promoForm.targetAudienceType === 'LIMITED' ? 'var(--c-primary)' : '#16A34A', fontWeight: 800 }}>
+                              {promoForm.targetAudienceType === 'LIMITED' ? `Máx. ${promoForm.maxRecipients} clientes` : `Todos (${clientsWithStoreCard.length})`}
+                            </span>
+                          </div>
+
+                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '8px', marginBottom: promoForm.targetAudienceType === 'LIMITED' ? '10px' : '0' }}>
+                            <button
+                              type="button"
+                              onClick={() => setPromoForm(prev => ({ ...prev, targetAudienceType: 'ALL' }))}
+                              className={`btn btn-sm ${promoForm.targetAudienceType !== 'LIMITED' ? 'btn-primary' : 'btn-secondary'}`}
+                            >
+                              👥 A todos mis fidelizados
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPromoForm(prev => ({ ...prev, targetAudienceType: 'LIMITED' }))}
+                              className={`btn btn-sm ${promoForm.targetAudienceType === 'LIMITED' ? 'btn-primary' : 'btn-secondary'}`}
+                            >
+                              🎯 Limitar personas
+                            </button>
+                          </div>
+
+                          {promoForm.targetAudienceType === 'LIMITED' && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', background: '#FFFFFF', padding: '8px 12px', borderRadius: '10px', border: '1px solid var(--border-subtle)' }}>
+                              <label style={{ fontSize: '0.74rem', fontWeight: 800, color: 'var(--text-main)', whiteSpace: 'nowrap' }}>
+                                Enviar push a máximo:
+                              </label>
+                              <input
+                                type="number"
+                                min="1"
+                                max={maxRecipientsCap > 0 ? Math.min(clientsWithStoreCard.length, maxRecipientsCap) : clientsWithStoreCard.length}
+                                value={promoForm.maxRecipients}
+                                onChange={(e) => setPromoForm(prev => ({ ...prev, maxRecipients: Math.max(1, parseInt(e.target.value, 10) || 1) }))}
+                                className="form-input"
+                                style={{ width: '80px', padding: '6px 10px', borderRadius: '8px', fontSize: '0.86rem', fontWeight: 900, textAlign: 'center' }}
+                              />
+                              <span style={{ fontSize: '0.70rem', color: 'var(--text-muted)' }}>
+                                personas de tu base ({clientsWithStoreCard.length} fidelizados)
+                              </span>
+                            </div>
+                          )}
+
+                          {maxRecipientsCap > 0 && (
+                            <div style={{ fontSize: '0.68rem', color: '#B45309', marginTop: '6px', fontWeight: 700 }}>
+                              🔒 Límite de la plataforma: máximo {maxRecipientsCap} destinatarios por envío.
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Disponibilidad y Límite de Cupos */}
+                        <div style={{ background: '#F8FAFC', padding: '14px', borderRadius: '14px', border: '1px solid var(--border-subtle)' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                            <label style={{ fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                              <Users size={15} color="var(--c-primary)" />
+                              <span>Límite de Personas / Cupos Disponibles</span>
+                            </label>
+                            <span style={{ fontSize: '0.70rem', color: promoForm.isUnlimited ? '#16A34A' : 'var(--text-muted)', fontWeight: 800 }}>
+                              {promoForm.isUnlimited ? '✨ Sin límite' : `${promoForm.totalStock} cupones máx.`}
+                            </span>
+                          </div>
+
+                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '8px', marginBottom: promoForm.isUnlimited ? '0' : '10px' }}>
+                            <button
+                              type="button"
+                              onClick={() => setPromoForm(prev => ({ ...prev, isUnlimited: false }))}
+                              className={`btn btn-sm ${!promoForm.isUnlimited ? 'btn-primary' : 'btn-secondary'}`}
+                            >
+                              👥 Con límite de cupos
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPromoForm(prev => ({ ...prev, isUnlimited: true }))}
+                              className={`btn btn-sm ${promoForm.isUnlimited ? 'btn-primary' : 'btn-secondary'}`}
+                            >
+                              ✨ Sin límite de personas
+                            </button>
+                          </div>
+
+                          {!promoForm.isUnlimited && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', background: '#FFFFFF', padding: '8px 12px', borderRadius: '10px', border: '1px solid var(--border-subtle)' }}>
+                              <label style={{ fontSize: '0.74rem', fontWeight: 800, color: 'var(--text-main)', whiteSpace: 'nowrap' }}>
+                                Cantidad total:
+                              </label>
+                              <input
+                                type="number"
+                                min="1"
+                                max="1000"
+                                value={promoForm.totalStock}
+                                onChange={(e) => setPromoForm(prev => ({ ...prev, totalStock: Math.max(1, parseInt(e.target.value, 10) || 1) }))}
+                                className="form-input"
+                                style={{ width: '80px', padding: '6px 10px', borderRadius: '8px', fontSize: '0.86rem', fontWeight: 900, textAlign: 'center' }}
+                                required={!promoForm.isUnlimited}
+                              />
+                              <span style={{ fontSize: '0.70rem', color: 'var(--text-muted)' }}>
+                                Se reducirá con cada cliente que lo tome hasta llegar a 0.
+                              </span>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Vigencia y Fecha Límite */}
+                        <div style={{ background: '#F8FAFC', padding: '14px', borderRadius: '14px', border: '1px solid var(--border-subtle)' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                            <label style={{ fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                              <Calendar size={15} color="var(--c-primary)" />
+                              <span>Vigencia del Cupón</span>
+                            </label>
+                          </div>
+
+                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '8px', marginBottom: '10px' }}>
+                            <button
+                              type="button"
+                              onClick={() => setPromoForm(prev => ({ ...prev, validityType: 'UNTIL_DATE' }))}
+                              className={`btn btn-sm ${promoForm.validityType === 'UNTIL_DATE' ? 'btn-primary' : 'btn-secondary'}`}
+                            >
+                              📅 Válido hasta la fecha
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPromoForm(prev => ({ ...prev, validityType: 'SINGLE_DAY' }))}
+                              className={`btn btn-sm ${promoForm.validityType === 'SINGLE_DAY' ? 'btn-primary' : 'btn-secondary'}`}
+                            >
+                              ⚡ Solo por el día
+                            </button>
+                          </div>
+
+                          <div>
+                            <input
+                              type="date"
+                              min={new Date().toISOString().slice(0, 10)}
+                              value={promoForm.validityDate}
+                              onChange={(e) => setPromoForm(prev => ({ ...prev, validityDate: e.target.value }))}
+                              className="form-input"
+                              style={{ width: '100%', padding: '9px 12px', borderRadius: '10px', fontSize: '0.84rem', fontWeight: 800, background: '#FFFFFF' }}
+                              required
+                            />
+                          </div>
+                        </div>
+
+                        {/* Botón de Enviar */}
+                        <button
+                          type="submit"
+                          disabled={isSendingPromo || isMonthlyLimitReached || !promoForm.title.trim() || !promoForm.message.trim()}
+                          className="btn btn-primary"
+                          style={{ marginTop: '8px', width: '100%' }}
+                        >
+                          <Send size={16} />
+                          <span>
+                            {isSendingPromo
+                              ? 'Disparando Cloud Function...'
+                              : (isMonthlyLimitReached
+                                ? '⛔ Límite mensual de envíos push alcanzado'
+                                : `Enviar Push a mis ${promoForm.targetAudienceType === 'LIMITED' ? Math.min(promoForm.maxRecipients, clientsWithStoreCard.length) : clientsWithStoreCard.length} Clientes`)}
+                          </span>
+                        </button>
+                      </form>
+                    </div>
+
+                    {/* Vista Previa Móvil (Smartphone Notification Mockup) */}
+                    <div className="glass-panel" style={{ padding: '24px', background: '#FFFFFF', borderRadius: '20px', display: 'flex', flexDirection: 'column' }}>
+                      <h3 style={{ fontSize: '1.05rem', fontWeight: 800, margin: '0 0 16px', color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <Eye size={18} color="var(--c-primary)" />
+                        <span>Vista Previa en el Celular del Cliente</span>
+                      </h3>
+
                       <div style={{
-                        marginTop: '10px',
-                        paddingTop: '8px',
-                        borderTop: '1px dashed #CBD5E1',
+                        flex: 1,
+                        background: '#0F172A',
+                        borderRadius: '24px',
+                        padding: '24px 16px',
                         display: 'flex',
+                        flexDirection: 'column',
                         alignItems: 'center',
-                        justifyContent: 'space-between',
-                        fontSize: '0.68rem',
-                        fontWeight: 800,
-                        flexWrap: 'wrap',
-                        gap: '6px'
+                        boxShadow: 'inset 0 2px 10px rgba(0,0,0,0.5)',
+                        border: '4px solid #334155'
                       }}>
-                        <span style={{ color: '#16A34A', display: 'flex', alignItems: 'center', gap: '3px' }}>
-                          🎟️ {promoForm.isUnlimited ? 'Cupos ilimitados' : `${promoForm.totalStock} cupos disp.`}
-                        </span>
-                        <span style={{ color: '#64748B' }}>
-                          {promoForm.validityType === 'SINGLE_DAY' ? `Solo el ${promoForm.validityDate}` : `Hasta el ${promoForm.validityDate}`}
-                        </span>
+                        {/* Phone Status Bar */}
+                        <div style={{ width: '100%', display: 'flex', justifyContent: 'space-between', color: '#94A3B8', fontSize: '0.68rem', fontWeight: 700, marginBottom: '20px', padding: '0 8px' }}>
+                          <span>9:41</span>
+                          <div style={{ display: 'flex', gap: '6px' }}>
+                            <span>5G</span>
+                            <span>100%</span>
+                          </div>
+                        </div>
+
+                        {/* Push Notification Card */}
+                        <div style={{
+                          width: '100%',
+                          maxWidth: '320px',
+                          background: 'rgba(255, 255, 255, 0.95)',
+                          backdropFilter: 'blur(10px)',
+                          borderRadius: '16px',
+                          padding: '12px 14px',
+                          boxShadow: '0 8px 24px rgba(0,0,0,0.3)',
+                          border: '1px solid rgba(255,255,255,0.4)',
+                          animation: 'fadeIn 0.2s ease'
+                        }}>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                              <div style={{
+                                width: '20px',
+                                height: '20px',
+                                borderRadius: '5px',
+                                background: 'var(--c-primary)',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                color: '#FFFFFF',
+                                fontSize: '0.62rem',
+                                fontWeight: 900
+                              }}>
+                                FC
+                              </div>
+                              <span style={{ fontSize: '0.72rem', fontWeight: 800, color: '#0F172A' }}>
+                                {currentStoreObj.name}
+                              </span>
+                            </div>
+                            <span style={{ fontSize: '0.62rem', color: '#64748B' }}>Ahora</span>
+                          </div>
+
+                          <div style={{ fontWeight: 800, fontSize: '0.84rem', color: '#0F172A', marginBottom: '3px' }}>
+                            {promoForm.title.trim() || '📢 ¡Promoción especial en tienda!'}
+                          </div>
+
+                          <div style={{ fontSize: '0.76rem', color: '#334155', lineHeight: 1.35, marginBottom: promoForm.imageUrl ? '8px' : '0' }}>
+                            {promoForm.message.trim() || 'Presenta tu tarjeta de fidelización en caja para aprovechar esta oferta exclusiva para clientes aliados.'}
+                          </div>
+
+                          {promoForm.imageUrl && (
+                            <div style={{ width: '100%', height: '110px', borderRadius: '10px', overflow: 'hidden', marginTop: '6px' }}>
+                              <img
+                                src={promoForm.imageUrl}
+                                alt="Banner promo"
+                                style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                                onError={(e) => { e.target.style.display = 'none'; }}
+                              />
+                            </div>
+                          )}
+                          {/* Badge de Cupo y Vigencia en la Notificación */}
+                          <div style={{
+                            marginTop: '10px',
+                            paddingTop: '8px',
+                            borderTop: '1px dashed #CBD5E1',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            fontSize: '0.68rem',
+                            fontWeight: 800,
+                            flexWrap: 'wrap',
+                            gap: '6px'
+                          }}>
+                            <span style={{ color: '#16A34A', display: 'flex', alignItems: 'center', gap: '3px' }}>
+                              🎟️ {promoForm.isUnlimited ? 'Cupos ilimitados' : `${promoForm.totalStock} cupos disp.`}
+                            </span>
+                            <span style={{ color: '#64748B' }}>
+                              {promoForm.validityType === 'SINGLE_DAY' ? `Solo el ${promoForm.validityDate}` : `Hasta el ${promoForm.validityDate}`}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div style={{ marginTop: 'auto', paddingTop: '20px', color: '#64748B', fontSize: '0.68rem', textAlign: 'center' }}>
+                          🔒 Se envía únicamente a los teléfonos con tu tarjeta activa.
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Historial de Promociones Enviadas y Gestión de Vencidas */}
+                  <div className="glass-panel" style={{ padding: '24px', background: '#FFFFFF', borderRadius: '20px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '12px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <History size={20} color="var(--c-primary)" />
+                        <div>
+                          <h3 style={{ fontSize: '1.05rem', fontWeight: 800, margin: 0, color: 'var(--text-main)' }}>
+                            Gestión de Promociones de {currentStoreObj.name}
+                          </h3>
+                          <p style={{ fontSize: '0.72rem', color: 'var(--text-muted)', margin: 0 }}>
+                            Las promociones vigentes se muestran a tus clientes; al vencer su fecha o agotarse pasan automáticamente al historial.
+                          </p>
+                        </div>
+                      </div>
+
+                      {/* Selector de Pestañas: Activas vs Historial de Vencidas */}
+                      <div className="tabs" style={{ marginBottom: 0 }}>
+                        <button
+                          type="button"
+                          onClick={() => setPromoSubTab('ACTIVES')}
+                          className={`tab-btn ${promoSubTab === 'ACTIVES' ? 'active' : ''}`}
+                        >
+                          <span>Activas ({activePromotionsList.length})</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setPromoSubTab('HISTORY')}
+                          className={`tab-btn ${promoSubTab === 'HISTORY' ? 'active' : ''}`}
+                        >
+                          <span>Finalizadas ({expiredPromotionsList.length})</span>
+                        </button>
                       </div>
                     </div>
 
-                    <div style={{ marginTop: 'auto', paddingTop: '20px', color: '#64748B', fontSize: '0.68rem', textAlign: 'center' }}>
-                      🔒 Se envía únicamente a los teléfonos con tu tarjeta activa.
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* Historial de Promociones Enviadas y Gestión de Vencidas */}
-              <div className="glass-panel" style={{ padding: '24px', background: '#FFFFFF', borderRadius: '20px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '12px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <History size={20} color="var(--c-primary)" />
-                    <div>
-                      <h3 style={{ fontSize: '1.05rem', fontWeight: 800, margin: 0, color: 'var(--text-main)' }}>
-                        Gestión de Promociones de {currentStoreObj.name}
-                      </h3>
-                      <p style={{ fontSize: '0.72rem', color: 'var(--text-muted)', margin: 0 }}>
-                        Las promociones vigentes se muestran a tus clientes; al vencer su fecha o agotarse pasan automáticamente al historial.
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Selector de Pestañas: Activas vs Historial de Vencidas */}
-                  <div style={{
-                    display: 'flex',
-                    background: '#F1F5F9',
-                    padding: '4px',
-                    borderRadius: '12px',
-                    gap: '4px'
-                  }}>
-                    <button
-                      type="button"
-                      onClick={() => setPromoSubTab('ACTIVES')}
-                      style={{
-                        padding: '6px 14px',
-                        borderRadius: '9px',
-                        border: 'none',
-                        fontSize: '0.76rem',
-                        fontWeight: 800,
-                        cursor: 'pointer',
-                        background: promoSubTab === 'ACTIVES' ? '#FFFFFF' : 'transparent',
-                        color: promoSubTab === 'ACTIVES' ? '#15803D' : '#64748B',
-                        boxShadow: promoSubTab === 'ACTIVES' ? '0 2px 6px rgba(0,0,0,0.06)' : 'none',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                        transition: 'all 0.15s ease'
-                      }}
-                    >
-                      <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#16A34A' }} />
-                      <span>Promociones Activas ({activePromotionsList.length})</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setPromoSubTab('HISTORY')}
-                      style={{
-                        padding: '6px 14px',
-                        borderRadius: '9px',
-                        border: 'none',
-                        fontSize: '0.76rem',
-                        fontWeight: 800,
-                        cursor: 'pointer',
-                        background: promoSubTab === 'HISTORY' ? '#FFFFFF' : 'transparent',
-                        color: promoSubTab === 'HISTORY' ? 'var(--c-primary)' : '#64748B',
-                        boxShadow: promoSubTab === 'HISTORY' ? '0 2px 6px rgba(0,0,0,0.06)' : 'none',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                        transition: 'all 0.15s ease'
-                      }}
-                    >
-                      <span>📁 Historial Vencidas ({expiredPromotionsList.length})</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* TAB 1: ACTIVAS */}
-                {promoSubTab === 'ACTIVES' && (
-                  activePromotionsList.length === 0 ? (
-                    <div style={{ textAlign: 'center', padding: '36px 16px', color: 'var(--text-muted)' }}>
-                      <Megaphone size={34} style={{ opacity: 0.35, margin: '0 auto 8px' }} />
-                      <p style={{ fontSize: '0.86rem', margin: 0, fontWeight: 700 }}>
-                        No tienes promociones activas actualmente.
-                      </p>
-                      <p style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: '4px' }}>
-                        Redacta una promoción arriba para difundirla por push a tus clientes o revisa el historial de vencidas para reactivar una anterior.
-                      </p>
-                    </div>
-                  ) : (
-                    <div className="promo-table-wrapper">
-                      <table className="promo-custom-table">
-                        <thead>
-                          <tr style={{ background: '#FAF8F5', borderBottom: '1.5px solid #EDE2D5' }}>
-                            <th style={{ padding: '12px 14px', textAlign: 'left', fontSize: '0.72rem', fontWeight: 800, color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.04em', width: '42%' }}>
-                              Promoción
-                            </th>
-                            <th style={{ padding: '12px 12px', textAlign: 'left', fontSize: '0.72rem', fontWeight: 800, color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.04em', width: '20%' }}>
-                              Cupos & Stock
-                            </th>
-                            <th style={{ padding: '12px 12px', textAlign: 'left', fontSize: '0.72rem', fontWeight: 800, color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.04em', width: '20%' }}>
-                              Vigencia & Difusión
-                            </th>
-                            <th style={{ padding: '12px 14px', textAlign: 'right', fontSize: '0.72rem', fontWeight: 800, color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.04em', width: '18%' }}>
-                              Acciones
-                            </th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {activePromotionsList.map((p) => {
-                            const hoursSinceLast = p.lastPushSentAt ? (Date.now() - new Date(p.lastPushSentAt).getTime()) / (1000 * 60 * 60) : 999;
-                            const isCooldownActive = hoursSinceLast < resendCooldownHours;
-                            const hoursLeft = Math.ceil(resendCooldownHours - hoursSinceLast);
-                            const remaining = p.remainingStock ?? p.totalStock;
-                            const stockPercent = p.totalStock > 0 ? Math.min(100, Math.max(0, (remaining / p.totalStock) * 100)) : 100;
-
-                            return (
-                              <tr key={p.id} className="promo-table-row" style={{ borderBottom: '1px solid #F1F5F9', transition: 'background 0.15s' }}>
-                                {/* Columna 1: Promoción */}
-                                <td style={{ padding: '12px 14px', verticalAlign: 'middle' }}>
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginBottom: '4px' }}>
-                                    <span style={{
-                                      padding: '2px 7px',
-                                      borderRadius: '6px',
-                                      fontSize: '0.66rem',
-                                      fontWeight: 800,
-                                      background: 'var(--c-secondary-soft, #F7EFE8)',
-                                      color: 'var(--c-primary, #70092B)'
-                                    }}>
-                                      {p.badgeType || 'PROMO'}
-                                    </span>
-                                    <span style={{
-                                      display: 'inline-flex',
-                                      alignItems: 'center',
-                                      gap: '3px',
-                                      padding: '2px 7px',
-                                      borderRadius: '999px',
-                                      fontSize: '0.66rem',
-                                      fontWeight: 800,
-                                      background: '#DCFCE7',
-                                      color: '#15803D'
-                                    }}>
-                                      <Check size={10} />
-                                      <span>Vigente</span>
-                                    </span>
-                                    <span style={{ fontSize: '0.72rem', color: '#94A3B8' }}>
-                                      • {formatPromoDate(p.createdAt, p.timestamp)}
-                                    </span>
-                                  </div>
-                                  <div style={{ fontWeight: 800, color: '#1E293B', fontSize: '0.88rem', lineHeight: 1.35 }}>
-                                    {p.title}
-                                  </div>
-                                  {p.description && (
-                                    <div style={{ fontSize: '0.75rem', color: '#64748B', marginTop: '2px', lineHeight: 1.3, maxWidth: '420px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                      {p.description}
-                                    </div>
-                                  )}
-                                </td>
-
-                                {/* Columna 2: Cupos y Reclamos */}
-                                <td style={{ padding: '12px 12px', verticalAlign: 'middle' }}>
-                                  <div style={{
-                                    fontWeight: 800,
-                                    color: p.isUnlimited ? '#16A34A' : (remaining > 0 ? '#1E293B' : '#EF4444'),
-                                    fontSize: '0.8rem',
-                                    lineHeight: 1.3
-                                  }}>
-                                    {p.isUnlimited ? '✨ Sin límite' : `${remaining} / ${p.totalStock} restantes`}
-                                  </div>
-                                  {!p.isUnlimited && p.totalStock > 0 && (
-                                    <div style={{ width: '100%', maxWidth: '110px', height: '4px', background: '#E2E8F0', borderRadius: '999px', margin: '4px 0', overflow: 'hidden' }}>
-                                      <div style={{ 
-                                        width: `${stockPercent}%`, 
-                                        height: '100%', 
-                                        background: remaining <= 2 ? '#EF4444' : '#16A34A',
-                                        borderRadius: '999px' 
-                                      }} />
-                                    </div>
-                                  )}
-                                  <div style={{ fontSize: '0.7rem', color: '#64748B' }}>
-                                    {p.claimedCount || (p.claimedUserIds?.length || 0)} reclamados
-                                  </div>
-                                </td>
-
-                                {/* Columna 3: Vigencia y Push */}
-                                <td style={{ padding: '12px 12px', verticalAlign: 'middle' }}>
-                                  <div style={{ fontSize: '0.76rem', fontWeight: 800, color: '#15803D', lineHeight: 1.3 }}>
-                                    {p.validityType === 'SINGLE_DAY' ? `⚡ Solo hoy (${p.validityDate || 'N/A'})` : `📅 Vence: ${p.validityDate || 'N/A'}`}
-                                  </div>
-                                  <div style={{ fontSize: '0.72rem', color: '#64748B', marginTop: '3px', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                    <BellRing size={12} color="#9C382A" />
-                                    <span>
-                                      {p.totalEnviados != null ? `${p.totalEnviados} enviados` : `${p.totalDestinatarios || 0} destinatarios`} 
-                                      {p.totalPushDispatches ? ` (${p.totalPushDispatches} push)` : ''}
-                                    </span>
-                                  </div>
-                                </td>
-
-                                {/* Columna 4: Acciones */}
-                                <td className="promo-actions-cell" style={{ padding: '12px 14px', verticalAlign: 'middle', textAlign: 'right' }}>
-                                  <div style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'flex-end', gap: '6px' }}>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleResendPush(p)}
-                                      disabled={isSendingPromo || isMonthlyLimitReached || isCooldownActive}
-                                      className="btn"
-                                      style={{
-                                        padding: '5px 9px',
-                                        borderRadius: '8px',
-                                        fontSize: '0.72rem',
-                                        fontWeight: 800,
-                                        background: isMonthlyLimitReached || isCooldownActive ? '#F1F5F9' : 'var(--c-secondary-soft, #F7EFE8)',
-                                        color: isMonthlyLimitReached || isCooldownActive ? '#94A3B8' : 'var(--c-primary, #70092B)',
-                                        border: isMonthlyLimitReached || isCooldownActive ? '1px solid #E2E8F0' : '1.5px solid var(--c-primary, #70092B)',
-                                        cursor: isMonthlyLimitReached || isCooldownActive ? 'not-allowed' : 'pointer',
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        gap: '4px',
-                                        whiteSpace: 'nowrap'
-                                      }}
-                                      title={
-                                        isMonthlyLimitReached
-                                          ? 'Has alcanzado tu límite mensual de envíos push'
-                                          : (isCooldownActive ? `Espera ${hoursLeft}h antes de reenviar esta misma promoción` : 'Volver a enviar notificación push a tus clientes')
-                                      }
-                                    >
-                                      <BellRing size={12} />
-                                      <span>
-                                        {isCooldownActive ? `${hoursLeft}h` : ((p.totalPushDispatches || 1) > 1 ? `Reenviar (${p.totalPushDispatches})` : 'Reenviar')}
-                                      </span>
-                                    </button>
-
-                                    <button
-                                      type="button"
-                                      onClick={() => handleExpirePromotion(p)}
-                                      className="btn btn-secondary"
-                                      style={{
-                                        padding: '5px 9px',
-                                        borderRadius: '8px',
-                                        fontSize: '0.72rem',
-                                        fontWeight: 800,
-                                        color: '#DC2626',
-                                        borderColor: '#FECDD3',
-                                        background: '#FFFFFF',
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        gap: '4px',
-                                        whiteSpace: 'nowrap'
-                                      }}
-                                      title="Finalizar esta promoción antes de tiempo y moverla al historial"
-                                    >
-                                      <span>⏹ Finalizar</span>
-                                    </button>
-                                  </div>
-                                </td>
+                    {/* TAB 1: ACTIVAS */}
+                    {promoSubTab === 'ACTIVES' && (
+                      activePromotionsList.length === 0 ? (
+                        <div style={{ textAlign: 'center', padding: '36px 16px', color: 'var(--text-muted)' }}>
+                          <Megaphone size={34} style={{ opacity: 0.35, margin: '0 auto 8px' }} />
+                          <p style={{ fontSize: '0.86rem', margin: 0, fontWeight: 700 }}>
+                            No tienes promociones activas actualmente.
+                          </p>
+                          <p style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: '4px' }}>
+                            Redacta una promoción arriba para difundirla por push a tus clientes o revisa el historial de vencidas para reactivar una anterior.
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="promo-table-wrapper">
+                          <table className="promo-custom-table">
+                            <thead>
+                              <tr style={{ background: '#F8FAFC', borderBottom: '1.5px solid #EDE2D5' }}>
+                                <th style={{ padding: '12px 14px', textAlign: 'left', fontSize: '0.72rem', fontWeight: 800, color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.04em', width: '42%' }}>
+                                  Promoción
+                                </th>
+                                <th style={{ padding: '12px 12px', textAlign: 'left', fontSize: '0.72rem', fontWeight: 800, color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.04em', width: '20%' }}>
+                                  Cupos & Stock
+                                </th>
+                                <th style={{ padding: '12px 12px', textAlign: 'left', fontSize: '0.72rem', fontWeight: 800, color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.04em', width: '20%' }}>
+                                  Vigencia & Difusión
+                                </th>
+                                <th style={{ padding: '12px 14px', textAlign: 'right', fontSize: '0.72rem', fontWeight: 800, color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.04em', width: '18%' }}>
+                                  Acciones
+                                </th>
                               </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  )
-                )}
+                            </thead>
+                            <tbody>
+                              {activePromotionsList.map((p) => {
+                                const hoursSinceLast = p.lastPushSentAt ? (Date.now() - new Date(p.lastPushSentAt).getTime()) / (1000 * 60 * 60) : 999;
+                                const isCooldownActive = hoursSinceLast < resendCooldownHours;
+                                const hoursLeft = Math.ceil(resendCooldownHours - hoursSinceLast);
+                                const remaining = p.remainingStock ?? p.totalStock;
+                                const stockPercent = p.totalStock > 0 ? Math.min(100, Math.max(0, (remaining / p.totalStock) * 100)) : 100;
 
-                {/* TAB 2: HISTORIAL DE PROMOCIONES VENCIDAS */}
-                {promoSubTab === 'HISTORY' && (
-                  expiredPromotionsList.length === 0 ? (
-                    <div style={{ textAlign: 'center', padding: '36px 16px', color: 'var(--text-muted)' }}>
-                      <p style={{ fontSize: '0.86rem', margin: 0, fontWeight: 700 }}>
-                        No hay promociones en el historial de vencidas todavía.
-                      </p>
-                      <p style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: '4px' }}>
-                        Cuando una promoción activa expire por fecha o se agote su cupo, se archivará aquí automáticamente con sus métricas.
-                      </p>
-                    </div>
-                  ) : (
-                    <div className="promo-table-wrapper">
-                      <table className="promo-custom-table">
-                        <thead>
-                          <tr style={{ background: '#FAF8F5', borderBottom: '1.5px solid #EDE2D5' }}>
-                            <th style={{ padding: '12px 14px', textAlign: 'left', fontSize: '0.72rem', fontWeight: 800, color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.04em', width: '42%' }}>
-                              Promoción Histórica
-                            </th>
-                            <th style={{ padding: '12px 12px', textAlign: 'left', fontSize: '0.72rem', fontWeight: 800, color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.04em', width: '20%' }}>
-                              Rendimiento / Cupones
-                            </th>
-                            <th style={{ padding: '12px 12px', textAlign: 'left', fontSize: '0.72rem', fontWeight: 800, color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.04em', width: '20%' }}>
-                              Finalización & Difusión
-                            </th>
-                            <th style={{ padding: '12px 14px', textAlign: 'right', fontSize: '0.72rem', fontWeight: 800, color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.04em', width: '18%' }}>
-                              Acciones
-                            </th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {expiredPromotionsList.map((p) => {
-                            const isAgotada = !p.isUnlimited && p.remainingStock !== undefined && p.remainingStock <= 0;
-                            return (
-                              <tr key={p.id} className="promo-table-row" style={{ borderBottom: '1px solid #F1F5F9', background: '#F8FAFC', opacity: 0.88, transition: 'background 0.15s' }}>
-                                {/* Columna 1: Promoción */}
-                                <td style={{ padding: '12px 14px', verticalAlign: 'middle' }}>
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginBottom: '4px' }}>
-                                    <span style={{
-                                      padding: '2px 7px',
-                                      borderRadius: '6px',
-                                      fontSize: '0.66rem',
-                                      fontWeight: 800,
-                                      background: '#E2E8F0',
-                                      color: '#475569'
-                                    }}>
-                                      {p.badgeType || 'PROMO'}
-                                    </span>
-                                    <span style={{
-                                      display: 'inline-flex',
-                                      alignItems: 'center',
-                                      gap: '3px',
-                                      padding: '2px 7px',
-                                      borderRadius: '999px',
-                                      fontSize: '0.66rem',
-                                      fontWeight: 800,
-                                      background: '#FEE2E2',
-                                      color: '#DC2626'
-                                    }}>
-                                      {isAgotada ? '⛔ Agotada' : '⌛ Finalizada'}
-                                    </span>
-                                    <span style={{ fontSize: '0.72rem', color: '#94A3B8' }}>
-                                      • {formatPromoDate(p.createdAt, p.timestamp)}
-                                    </span>
-                                  </div>
-                                  <div style={{ fontWeight: 800, color: '#1E293B', fontSize: '0.88rem', lineHeight: 1.35 }}>
-                                    {p.title}
-                                  </div>
-                                  {p.description && (
-                                    <div style={{ fontSize: '0.75rem', color: '#64748B', marginTop: '2px', lineHeight: 1.3, maxWidth: '420px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                      {p.description}
-                                    </div>
-                                  )}
-                                </td>
+                                return (
+                                  <tr key={p.id} className="promo-table-row" style={{ borderBottom: '1px solid #F1F5F9', transition: 'background 0.15s' }}>
+                                    {/* Columna 1: Promoción */}
+                                    <td style={{ padding: '12px 14px', verticalAlign: 'middle' }}>
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginBottom: '4px' }}>
+                                        <span style={{
+                                          padding: '2px 7px',
+                                          borderRadius: '6px',
+                                          fontSize: '0.66rem',
+                                          fontWeight: 800,
+                                          background: 'var(--c-secondary-soft, #F7EFE8)',
+                                          color: 'var(--c-primary, #70092B)'
+                                        }}>
+                                          {p.badgeType || 'PROMO'}
+                                        </span>
+                                        <span style={{
+                                          display: 'inline-flex',
+                                          alignItems: 'center',
+                                          gap: '3px',
+                                          padding: '2px 7px',
+                                          borderRadius: '999px',
+                                          fontSize: '0.66rem',
+                                          fontWeight: 800,
+                                          background: '#DCFCE7',
+                                          color: '#15803D'
+                                        }}>
+                                          <Check size={10} />
+                                          <span>Vigente</span>
+                                        </span>
+                                        <span style={{ fontSize: '0.72rem', color: '#94A3B8' }}>
+                                          • {formatPromoDate(p.createdAt, p.timestamp)}
+                                        </span>
+                                      </div>
+                                      <div style={{ fontWeight: 800, color: '#1E293B', fontSize: '0.88rem', lineHeight: 1.35 }}>
+                                        {p.title}
+                                      </div>
+                                      {p.description && (
+                                        <div style={{ fontSize: '0.75rem', color: '#64748B', marginTop: '2px', lineHeight: 1.3, maxWidth: '420px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                          {p.description}
+                                        </div>
+                                      )}
+                                    </td>
 
-                                {/* Columna 2: Cupones Tomados */}
-                                <td style={{ padding: '12px 12px', verticalAlign: 'middle' }}>
-                                  <div style={{ fontWeight: 800, color: '#1E293B', fontSize: '0.8rem', lineHeight: 1.3 }}>
-                                    {p.claimedCount || (p.claimedUserIds?.length || 0)} cupones tomados
-                                  </div>
-                                  <div style={{ fontSize: '0.7rem', color: '#64748B', marginTop: '2px' }}>
-                                    {p.isUnlimited ? 'Cupos ilimitados' : `${p.totalStock} cupos emitidos`}
-                                  </div>
-                                </td>
+                                    {/* Columna 2: Cupos y Reclamos */}
+                                    <td style={{ padding: '12px 12px', verticalAlign: 'middle' }}>
+                                      <div style={{
+                                        fontWeight: 800,
+                                        color: p.isUnlimited ? '#16A34A' : (remaining > 0 ? '#1E293B' : '#EF4444'),
+                                        fontSize: '0.8rem',
+                                        lineHeight: 1.3
+                                      }}>
+                                        {p.isUnlimited ? '✨ Sin límite' : `${remaining} / ${p.totalStock} restantes`}
+                                      </div>
+                                      {!p.isUnlimited && p.totalStock > 0 && (
+                                        <div style={{ width: '100%', maxWidth: '110px', height: '4px', background: '#E2E8F0', borderRadius: '999px', margin: '4px 0', overflow: 'hidden' }}>
+                                          <div style={{
+                                            width: `${stockPercent}%`,
+                                            height: '100%',
+                                            background: remaining <= 2 ? '#EF4444' : '#16A34A',
+                                            borderRadius: '999px'
+                                          }} />
+                                        </div>
+                                      )}
+                                      <div style={{ fontSize: '0.7rem', color: '#64748B' }}>
+                                        {p.claimedCount || (p.claimedUserIds?.length || 0)} reclamados
+                                      </div>
+                                    </td>
 
-                                {/* Columna 3: Fecha finalización y Push */}
-                                <td style={{ padding: '12px 12px', verticalAlign: 'middle' }}>
-                                  <div style={{ fontSize: '0.76rem', fontWeight: 800, color: '#DC2626', lineHeight: 1.3 }}>
-                                    ⌛ Finalizó: {p.validityDate || (p.expiredAt ? formatPromoDate(p.expiredAt) : 'Pasada')}
-                                  </div>
-                                  <div style={{ fontSize: '0.72rem', color: '#64748B', marginTop: '3px' }}>
-                                    🔔 {p.totalPushDispatches || 1} difusión(es) {p.totalEnviados ? `(${p.totalEnviados} envíos)` : ''}
-                                  </div>
-                                </td>
+                                    {/* Columna 3: Vigencia y Push */}
+                                    <td style={{ padding: '12px 12px', verticalAlign: 'middle' }}>
+                                      <div style={{ fontSize: '0.76rem', fontWeight: 800, color: '#15803D', lineHeight: 1.3 }}>
+                                        {p.validityType === 'SINGLE_DAY' ? `⚡ Solo hoy (${p.validityDate || 'N/A'})` : `📅 Vence: ${p.validityDate || 'N/A'}`}
+                                      </div>
+                                      <div style={{ fontSize: '0.72rem', color: '#64748B', marginTop: '3px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                                        <BellRing size={12} color="#70092B" />
+                                        <span>
+                                          {p.totalEnviados != null ? `${p.totalEnviados} enviados` : `${p.totalDestinatarios || 0} destinatarios`}
+                                          {p.totalPushDispatches ? ` (${p.totalPushDispatches} push)` : ''}
+                                        </span>
+                                      </div>
+                                    </td>
 
-                                {/* Columna 4: Acciones */}
-                                <td className="promo-actions-cell" style={{ padding: '12px 14px', verticalAlign: 'middle', textAlign: 'right' }}>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleReusePromotion(p)}
-                                    className="btn btn-secondary"
-                                    style={{
-                                      padding: '6px 12px',
-                                      borderRadius: '8px',
-                                      fontSize: '0.74rem',
-                                      fontWeight: 800,
-                                      color: 'var(--c-primary, #70092B)',
-                                      borderColor: 'var(--c-primary-soft, #EDE2D5)',
-                                      background: '#FFFFFF',
-                                      display: 'inline-flex',
-                                      alignItems: 'center',
-                                      gap: '4px',
-                                      whiteSpace: 'nowrap'
-                                    }}
-                                    title="Cargar estos datos en el formulario para volver a publicarla con nueva fecha"
-                                  >
-                                    <span>🔄 Reutilizar</span>
-                                  </button>
-                                </td>
+                                    {/* Columna 4: Acciones */}
+                                    <td className="promo-actions-cell" style={{ padding: '12px 14px', verticalAlign: 'middle', textAlign: 'right' }}>
+                                      <div style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'flex-end', gap: '6px' }}>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleResendPush(p)}
+                                          disabled={isSendingPromo || isMonthlyLimitReached || isCooldownActive}
+                                          className="btn"
+                                          style={{
+                                            padding: '5px 9px',
+                                            borderRadius: '8px',
+                                            fontSize: '0.72rem',
+                                            fontWeight: 800,
+                                            background: isMonthlyLimitReached || isCooldownActive ? '#F1F5F9' : 'var(--c-secondary-soft, #F7EFE8)',
+                                            color: isMonthlyLimitReached || isCooldownActive ? '#94A3B8' : 'var(--c-primary, #70092B)',
+                                            border: isMonthlyLimitReached || isCooldownActive ? '1px solid #E2E8F0' : '1.5px solid var(--c-primary, #70092B)',
+                                            cursor: isMonthlyLimitReached || isCooldownActive ? 'not-allowed' : 'pointer',
+                                            display: 'inline-flex',
+                                            alignItems: 'center',
+                                            gap: '4px',
+                                            whiteSpace: 'nowrap'
+                                          }}
+                                          title={
+                                            isMonthlyLimitReached
+                                              ? 'Has alcanzado tu límite mensual de envíos push'
+                                              : (isCooldownActive ? `Espera ${hoursLeft}h antes de reenviar esta misma promoción` : 'Volver a enviar notificación push a tus clientes')
+                                          }
+                                        >
+                                          <BellRing size={12} />
+                                          <span>
+                                            {isCooldownActive ? `${hoursLeft}h` : ((p.totalPushDispatches || 1) > 1 ? `Reenviar (${p.totalPushDispatches})` : 'Reenviar')}
+                                          </span>
+                                        </button>
+
+                                        <button
+                                          type="button"
+                                          onClick={() => handleExpirePromotion(p)}
+                                          className="btn btn-secondary"
+                                          style={{
+                                            padding: '5px 9px',
+                                            borderRadius: '8px',
+                                            fontSize: '0.72rem',
+                                            fontWeight: 800,
+                                            color: '#DC2626',
+                                            borderColor: '#FECDD3',
+                                            background: '#FFFFFF',
+                                            display: 'inline-flex',
+                                            alignItems: 'center',
+                                            gap: '4px',
+                                            whiteSpace: 'nowrap'
+                                          }}
+                                          title="Finalizar esta promoción antes de tiempo y moverla al historial"
+                                        >
+                                          <span>⏹ Finalizar</span>
+                                        </button>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )
+                    )}
+
+                    {/* TAB 2: HISTORIAL DE PROMOCIONES VENCIDAS */}
+                    {promoSubTab === 'HISTORY' && (
+                      expiredPromotionsList.length === 0 ? (
+                        <div style={{ textAlign: 'center', padding: '36px 16px', color: 'var(--text-muted)' }}>
+                          <p style={{ fontSize: '0.86rem', margin: 0, fontWeight: 700 }}>
+                            No hay promociones en el historial de vencidas todavía.
+                          </p>
+                          <p style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: '4px' }}>
+                            Cuando una promoción activa expire por fecha o se agote su cupo, se archivará aquí automáticamente con sus métricas.
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="promo-table-wrapper">
+                          <table className="promo-custom-table">
+                            <thead>
+                              <tr style={{ background: '#F8FAFC', borderBottom: '1.5px solid #EDE2D5' }}>
+                                <th style={{ padding: '12px 14px', textAlign: 'left', fontSize: '0.72rem', fontWeight: 800, color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.04em', width: '42%' }}>
+                                  Promoción Histórica
+                                </th>
+                                <th style={{ padding: '12px 12px', textAlign: 'left', fontSize: '0.72rem', fontWeight: 800, color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.04em', width: '20%' }}>
+                                  Rendimiento / Cupones
+                                </th>
+                                <th style={{ padding: '12px 12px', textAlign: 'left', fontSize: '0.72rem', fontWeight: 800, color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.04em', width: '20%' }}>
+                                  Finalización & Difusión
+                                </th>
+                                <th style={{ padding: '12px 14px', textAlign: 'right', fontSize: '0.72rem', fontWeight: 800, color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.04em', width: '18%' }}>
+                                  Acciones
+                                </th>
                               </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  )
-                )}
-              </div>
+                            </thead>
+                            <tbody>
+                              {expiredPromotionsList.map((p) => {
+                                const isAgotada = !p.isUnlimited && p.remainingStock !== undefined && p.remainingStock <= 0;
+                                return (
+                                  <tr key={p.id} className="promo-table-row" style={{ borderBottom: '1px solid #F1F5F9', background: '#F8FAFC', opacity: 0.88, transition: 'background 0.15s' }}>
+                                    {/* Columna 1: Promoción */}
+                                    <td style={{ padding: '12px 14px', verticalAlign: 'middle' }}>
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginBottom: '4px' }}>
+                                        <span style={{
+                                          padding: '2px 7px',
+                                          borderRadius: '6px',
+                                          fontSize: '0.66rem',
+                                          fontWeight: 800,
+                                          background: '#E2E8F0',
+                                          color: '#475569'
+                                        }}>
+                                          {p.badgeType || 'PROMO'}
+                                        </span>
+                                        <span style={{
+                                          display: 'inline-flex',
+                                          alignItems: 'center',
+                                          gap: '3px',
+                                          padding: '2px 7px',
+                                          borderRadius: '999px',
+                                          fontSize: '0.66rem',
+                                          fontWeight: 800,
+                                          background: '#FEE2E2',
+                                          color: '#DC2626'
+                                        }}>
+                                          {isAgotada ? '⛔ Agotada' : '⌛ Finalizada'}
+                                        </span>
+                                        <span style={{ fontSize: '0.72rem', color: '#94A3B8' }}>
+                                          • {formatPromoDate(p.createdAt, p.timestamp)}
+                                        </span>
+                                      </div>
+                                      <div style={{ fontWeight: 800, color: '#1E293B', fontSize: '0.88rem', lineHeight: 1.35 }}>
+                                        {p.title}
+                                      </div>
+                                      {p.description && (
+                                        <div style={{ fontSize: '0.75rem', color: '#64748B', marginTop: '2px', lineHeight: 1.3, maxWidth: '420px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                          {p.description}
+                                        </div>
+                                      )}
+                                    </td>
 
-            </div>
-          )}
+                                    {/* Columna 2: Cupones Tomados */}
+                                    <td style={{ padding: '12px 12px', verticalAlign: 'middle' }}>
+                                      <div style={{ fontWeight: 800, color: '#1E293B', fontSize: '0.8rem', lineHeight: 1.3 }}>
+                                        {p.claimedCount || (p.claimedUserIds?.length || 0)} cupones tomados
+                                      </div>
+                                      <div style={{ fontSize: '0.7rem', color: '#64748B', marginTop: '2px' }}>
+                                        {p.isUnlimited ? 'Cupos ilimitados' : `${p.totalStock} cupos emitidos`}
+                                      </div>
+                                    </td>
 
-          {/* MODULE 6: AFICHE Y CÓDIGO QR DE MOSTRADOR CON MASCOTA FIDELY */}
-          {activeTab === 'QR_DISPLAY' && (
-            <div style={{ maxWidth: '640px', margin: '0 auto' }}>
-              <StoreQrPrintStand
-                store={safeStore}
-                config={config}
-                isModal={false}
-              />
-            </div>
-          )}
+                                    {/* Columna 3: Fecha finalización y Push */}
+                                    <td style={{ padding: '12px 12px', verticalAlign: 'middle' }}>
+                                      <div style={{ fontSize: '0.76rem', fontWeight: 800, color: '#DC2626', lineHeight: 1.3 }}>
+                                        ⌛ Finalizó: {p.validityDate || (p.expiredAt ? formatPromoDate(p.expiredAt) : 'Pasada')}
+                                      </div>
+                                      <div style={{ fontSize: '0.72rem', color: '#64748B', marginTop: '3px' }}>
+                                        🔔 {p.totalPushDispatches || 1} difusión(es) {p.totalEnviados ? `(${p.totalEnviados} envíos)` : ''}
+                                      </div>
+                                    </td>
 
-          {/* MODULE 7: MEMBRESÍA & FACTURACIÓN FIDELY PRO */}
-          {activeTab === 'MEMBERSHIP' && (
-            <StoreSubscriptionPaywallView
-              store={currentStoreObj}
-              stores={stores}
-              config={config}
-              dolarRateInfo={dolarRateInfo}
-              onRefresh={() => {
-                const refreshed = stores.find(s => s.id === currentStoreObj?.id);
-                if (refreshed) setCurrentStoreObj(refreshed);
-              }}
-              onNotify={onNotify}
-              onLogout={onLogout}
-              isEmbedded={true}
-              onBack={() => {
-                setActiveTab('CHECKOUT');
-                setIsMobilePosMode(true);
-              }}
-            />
-          )}
+                                    {/* Columna 4: Acciones */}
+                                    <td className="promo-actions-cell" style={{ padding: '12px 14px', verticalAlign: 'middle', textAlign: 'right' }}>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleReusePromotion(p)}
+                                        className="btn btn-secondary"
+                                        style={{
+                                          padding: '6px 12px',
+                                          borderRadius: '8px',
+                                          fontSize: '0.74rem',
+                                          fontWeight: 800,
+                                          color: 'var(--c-primary, #70092B)',
+                                          borderColor: 'var(--c-primary-soft, #EDE2D5)',
+                                          background: '#FFFFFF',
+                                          display: 'inline-flex',
+                                          alignItems: 'center',
+                                          gap: '4px',
+                                          whiteSpace: 'nowrap'
+                                        }}
+                                        title="Cargar estos datos en el formulario para volver a publicarla con nueva fecha"
+                                      >
+                                        <span>🔄 Reutilizar</span>
+                                      </button>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )
+                    )}
+                  </div>
 
-          {/* MODULE 8: ESTRATEGA DE VENTAS & MARKETING CON DEEPSEEK IA */}
-          {activeTab === 'AI_STRATEGIST' && (
-            <AiSalesStrategistPanel
-              store={safeStore}
-              purchases={safeStorePurchases}
-              products={products.filter(p => !p.storeId || p.storeId === safeStore.id)}
-              clients={clientsWithStoreCard}
-              redemptions={safeStoreRedemptions}
-              onNotify={onNotify}
-            />
-          )}
+                </div>
+              )}
+
+              {/* MODULE 6: AFICHE Y CÓDIGO QR DE MOSTRADOR CON MASCOTA FIDELY */}
+              {activeTab === 'QR_DISPLAY' && (
+                <div style={{ maxWidth: '640px', margin: '0 auto' }}>
+                  <StoreQrPrintStand
+                    store={safeStore}
+                    config={config}
+                    isModal={false}
+                  />
+                </div>
+              )}
+
+              {/* MODULE 7: MEMBRESÍA & FACTURACIÓN FIDELY PRO */}
+              {activeTab === 'MEMBERSHIP' && (
+                <StoreSubscriptionPaywallView
+                  store={currentStoreObj}
+                  stores={stores}
+                  config={config}
+                  dolarRateInfo={dolarRateInfo}
+                  onRefresh={() => {
+                    const refreshed = stores.find(s => s.id === currentStoreObj?.id);
+                    if (refreshed) setCurrentStoreObj(refreshed);
+                  }}
+                  onNotify={onNotify}
+                  onLogout={onLogout}
+                  isEmbedded={true}
+                  onBack={() => {
+                    setActiveTab('CHECKOUT');
+                    setIsMobilePosMode(true);
+                  }}
+                />
+              )}
+
+              {/* MODULE 8: ESTRATEGA DE VENTAS & MARKETING CON DEEPSEEK IA */}
+              {activeTab === 'AI_STRATEGIST' && (
+                <AiSalesStrategistPanel
+                  store={safeStore}
+                  purchases={safeStorePurchases}
+                  products={products.filter(p => !p.storeId || p.storeId === safeStore.id)}
+                  clients={clientsWithStoreCard}
+                  redemptions={safeStoreRedemptions}
+                  onNotify={onNotify}
+                />
+              )}
 
 
 
-          </div> {/* End pos-workspace-content */}
-      </div> {/* End pos-main-workspace */}
+            </div> {/* End pos-workspace-content */}
+          </div> {/* End pos-main-workspace */}
         </>
       )}
 
@@ -8744,7 +8521,7 @@ export default function POSView({
               }}>
                 <CheckCircle2 size={26} />
               </div>
-              <h3 style={{ fontSize: '1.2rem', fontWeight: 800 }}>¡Venta & Puntos Procesados!</h3>
+              <h3 style={{ fontSize: '1.2rem', fontWeight: 800 }}>¡Venta & Sello Procesados!</h3>
               <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>Comprobante fidely CLUB</p>
             </div>
 
@@ -8830,7 +8607,7 @@ export default function POSView({
 
               {/* Payment Methods Breakdown if recorded */}
               {completedTicket.payments && Object.values(completedTicket.payments).some(v => Boolean(v && v !== '0')) && (
-                <div style={{ background: '#FAF8F5', padding: '6px 10px', borderRadius: '6px', fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                <div style={{ background: '#F8FAFC', padding: '6px 10px', borderRadius: '6px', fontSize: '0.72rem', color: 'var(--text-muted)' }}>
                   <strong>Formas de Cobro: </strong>
                   {[
                     completedTicket.payments.cashUsd > 0 ? `Efectivo $${completedTicket.payments.cashUsd}` : null,
@@ -8844,31 +8621,35 @@ export default function POSView({
               )}
 
               <div style={{
-                background: '#FAF4EE',
-                border: '1.5px solid var(--c-primary)',
-                color: 'var(--c-primary)',
+                background: '#FDF2F4',
+                border: '1.5px solid #F3D0D8',
+                color: '#70092B',
                 padding: '10px 14px',
-                borderRadius: 'var(--radius-sm)',
+                borderRadius: '14px',
                 display: 'flex',
                 justifyContent: 'space-between',
                 alignItems: 'center',
                 marginTop: '6px'
               }}>
-                <span style={{ fontWeight: 800 }}>Puntos Sumados a este Local:</span>
-                <strong style={{ fontSize: '1.15rem' }}>+{completedTicket.pointsEarned} pts</strong>
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: '6px', fontSize: '0.82rem' }}>
-                <span style={{ color: 'var(--text-muted)' }}>Nuevo Saldo en {completedTicket.storeName.replace('Sucursal ', '')}:</span>
-                <strong style={{ color: 'var(--c-primary)' }}>
-                  {completedTicket.newStoreBalance} pts (US${((completedTicket.newStoreBalance || 0) * config.pointValueUsd).toFixed(2)})
+                <span style={{ fontWeight: 800 }}>Sellos en esta Compra:</span>
+                <strong style={{ fontSize: '1.1rem' }}>
+                  {(completedTicket.stampEarned ?? (completedTicket.pointsEarned > 0 ? 1 : 0)) > 0
+                    ? '+1 Sello'
+                    : '0 Sellos'}
                 </strong>
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.8rem', color: 'var(--text-dim)' }}>
-                <span>Saldo Total Global fidely:</span>
-                <strong>{completedTicket.newBalance} pts</strong>
-              </div>
+              {completedTicket.newStampsCount !== undefined && (
+                <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: '6px', fontSize: '0.84rem' }}>
+                  <span style={{ color: 'var(--text-muted)' }}>
+                    Tarjeta en {completedTicket.storeName.replace('Sucursal ', '')}:
+                  </span>
+                  <strong style={{ color: '#70092B' }}>
+                    {completedTicket.newStampsCount} / {completedTicket.stampsTarget || 6} sellos
+                    {completedTicket.newStampsCount >= (completedTicket.stampsTarget || 6) ? ' 🎉' : ''}
+                  </strong>
+                </div>
+              )}
             </div>
 
             <div style={{ display: 'flex', gap: '8px' }}>
@@ -8884,7 +8665,7 @@ export default function POSView({
               <button
                 type="button"
                 onClick={() => setCompletedTicket(null)}
-                className="btn btn-accent"
+                className="btn btn-primary"
                 style={{ flex: 1 }}
               >
                 <span>Listo</span>
@@ -9056,7 +8837,7 @@ export default function POSView({
 
               {/* Total to Pay Banner */}
               <div style={{
-                background: 'linear-gradient(135deg, #FAF8F5 0%, #FFFFFF 100%)',
+                background: 'linear-gradient(135deg, #F8FAFC 0%, #FFFFFF 100%)',
                 border: '2px solid var(--c-primary)',
                 borderRadius: 'var(--radius-md)',
                 padding: '14px 18px',
@@ -9102,7 +8883,7 @@ export default function POSView({
                       padding: '8px 6px',
                       borderRadius: '8px',
                       border: selectedPaymentMethod === 'cashUsd' ? '2px solid var(--c-primary)' : '1px solid #E5E7EB',
-                      background: selectedPaymentMethod === 'cashUsd' ? '#FAF4EE' : '#FFFFFF',
+                      background: selectedPaymentMethod === 'cashUsd' ? '#FDF2F4' : '#FFFFFF',
                       color: selectedPaymentMethod === 'cashUsd' ? 'var(--c-primary)' : 'var(--text-main)',
                       fontWeight: selectedPaymentMethod === 'cashUsd' ? 800 : 600,
                       fontSize: '0.76rem',
@@ -9125,7 +8906,7 @@ export default function POSView({
                       padding: '8px 6px',
                       borderRadius: '8px',
                       border: selectedPaymentMethod === 'cashVes' ? '2px solid var(--c-primary)' : '1px solid #E5E7EB',
-                      background: selectedPaymentMethod === 'cashVes' ? '#FAF4EE' : '#FFFFFF',
+                      background: selectedPaymentMethod === 'cashVes' ? '#FDF2F4' : '#FFFFFF',
                       color: selectedPaymentMethod === 'cashVes' ? 'var(--c-primary)' : 'var(--text-main)',
                       fontWeight: selectedPaymentMethod === 'cashVes' ? 800 : 600,
                       fontSize: '0.76rem',
@@ -9148,7 +8929,7 @@ export default function POSView({
                       padding: '8px 6px',
                       borderRadius: '8px',
                       border: selectedPaymentMethod === 'posDebitVes' ? '2px solid var(--c-primary)' : '1px solid #E5E7EB',
-                      background: selectedPaymentMethod === 'posDebitVes' ? '#FAF4EE' : '#FFFFFF',
+                      background: selectedPaymentMethod === 'posDebitVes' ? '#FDF2F4' : '#FFFFFF',
                       color: selectedPaymentMethod === 'posDebitVes' ? 'var(--c-primary)' : 'var(--text-main)',
                       fontWeight: selectedPaymentMethod === 'posDebitVes' ? 800 : 600,
                       fontSize: '0.76rem',
@@ -9173,7 +8954,7 @@ export default function POSView({
                       padding: '8px 6px',
                       borderRadius: '8px',
                       border: selectedPaymentMethod === 'pagoMovilVes' ? '2px solid var(--c-primary)' : '1px solid #E5E7EB',
-                      background: selectedPaymentMethod === 'pagoMovilVes' ? '#FAF4EE' : '#FFFFFF',
+                      background: selectedPaymentMethod === 'pagoMovilVes' ? '#FDF2F4' : '#FFFFFF',
                       color: selectedPaymentMethod === 'pagoMovilVes' ? 'var(--c-primary)' : 'var(--text-main)',
                       fontWeight: selectedPaymentMethod === 'pagoMovilVes' ? 800 : 600,
                       fontSize: '0.76rem',
@@ -9196,7 +8977,7 @@ export default function POSView({
                       padding: '8px 6px',
                       borderRadius: '8px',
                       border: selectedPaymentMethod === 'zelleUsd' ? '2px solid var(--c-primary)' : '1px solid #E5E7EB',
-                      background: selectedPaymentMethod === 'zelleUsd' ? '#FAF4EE' : '#FFFFFF',
+                      background: selectedPaymentMethod === 'zelleUsd' ? '#FDF2F4' : '#FFFFFF',
                       color: selectedPaymentMethod === 'zelleUsd' ? 'var(--c-primary)' : 'var(--text-main)',
                       fontWeight: selectedPaymentMethod === 'zelleUsd' ? 800 : 600,
                       fontSize: '0.76rem',
@@ -9224,7 +9005,7 @@ export default function POSView({
                       padding: '8px 6px',
                       borderRadius: '8px',
                       border: selectedPaymentMethod === 'MIXED' ? '2px solid var(--c-primary)' : '1px dashed #D1D5DB',
-                      background: selectedPaymentMethod === 'MIXED' ? '#FAF4EE' : '#FFFFFF',
+                      background: selectedPaymentMethod === 'MIXED' ? '#FDF2F4' : '#FFFFFF',
                       color: selectedPaymentMethod === 'MIXED' ? 'var(--c-primary)' : 'var(--text-muted)',
                       fontWeight: selectedPaymentMethod === 'MIXED' ? 800 : 600,
                       fontSize: '0.76rem',
@@ -9250,7 +9031,7 @@ export default function POSView({
 
               {/* Form Fields: Only enabled for the selected method */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '280px', overflowY: 'auto', paddingRight: '4px', marginBottom: '14px' }}>
-                
+
                 {/* 1. Efectivo USD */}
                 {(() => {
                   const isEnabled = isMethodEnabled('cashUsd');
@@ -9264,7 +9045,7 @@ export default function POSView({
                       transition: 'all 0.15s ease'
                     }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
-                        <label 
+                        <label
                           onClick={() => {
                             if (selectedPaymentMethod === 'MIXED') handleToggleMixedMethod('cashUsd');
                             else handleSelectSingleMethod('cashUsd');
@@ -9330,7 +9111,7 @@ export default function POSView({
                       transition: 'all 0.15s ease'
                     }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
-                        <label 
+                        <label
                           onClick={() => {
                             if (selectedPaymentMethod === 'MIXED') handleToggleMixedMethod('cashVes');
                             else handleSelectSingleMethod('cashVes');
@@ -9396,7 +9177,7 @@ export default function POSView({
                       transition: 'all 0.15s ease'
                     }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
-                        <label 
+                        <label
                           onClick={() => {
                             if (selectedPaymentMethod === 'MIXED') handleToggleMixedMethod('posDebitVes');
                             else handleSelectSingleMethod('posDebitVes');
@@ -9462,7 +9243,7 @@ export default function POSView({
                       transition: 'all 0.15s ease'
                     }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
-                        <label 
+                        <label
                           onClick={() => {
                             if (selectedPaymentMethod === 'MIXED') handleToggleMixedMethod('pagoMovilVes');
                             else handleSelectSingleMethod('pagoMovilVes');
@@ -9544,7 +9325,7 @@ export default function POSView({
                       transition: 'all 0.15s ease'
                     }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
-                        <label 
+                        <label
                           onClick={() => {
                             if (selectedPaymentMethod === 'MIXED') handleToggleMixedMethod('zelleUsd');
                             else handleSelectSingleMethod('zelleUsd');
@@ -9626,7 +9407,7 @@ export default function POSView({
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
                   <span style={{ fontSize: '0.80rem', color: 'var(--text-muted)', fontWeight: 700 }}>Total Abonado:</span>
                   <strong style={{ fontSize: '0.96rem', color: 'var(--text-main)' }}>
-                    US${totalPaidConvertedUsd.toFixed(2)} ({ (totalPaidConvertedUsd * config.vesExchangeRate).toFixed(2) } VES)
+                    US${totalPaidConvertedUsd.toFixed(2)} ({(totalPaidConvertedUsd * config.vesExchangeRate).toFixed(2)} VES)
                   </strong>
                 </div>
 
@@ -9758,7 +9539,7 @@ export default function POSView({
                 </div>
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '16px', background: '#FAF8F5', padding: '10px 12px', borderRadius: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '16px', background: '#F8FAFC', padding: '10px 12px', borderRadius: '8px' }}>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.80rem', fontWeight: 700, cursor: 'pointer' }}>
                   <input
                     type="checkbox"
@@ -9805,21 +9586,21 @@ export default function POSView({
                   Para el local: <strong>{safeStore.name}</strong>
                 </div>
               </div>
-              <button 
-                onClick={() => setShowProposeRewardModal(false)} 
+              <button
+                onClick={() => setShowProposeRewardModal(false)}
                 style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', padding: '4px' }}
               >
                 <X size={20} />
               </button>
             </div>
 
-            <div style={{ 
-              background: '#FAF8F5', 
-              border: '1px solid #EDE2D5', 
-              borderRadius: '10px', 
-              padding: '10px 14px', 
-              marginBottom: '16px', 
-              fontSize: '0.78rem', 
+            <div style={{
+              background: '#F8FAFC',
+              border: '1px solid #EDE2D5',
+              borderRadius: '10px',
+              padding: '10px 14px',
+              marginBottom: '16px',
+              fontSize: '0.78rem',
               color: 'var(--text-muted)',
               lineHeight: 1.4
             }}>
@@ -9890,7 +9671,7 @@ export default function POSView({
                     {rewardProposalForm.stampsCost || 6} sellos
                   </span>
                 </div>
-                
+
                 <p style={{ fontSize: '0.74rem', color: '#78350F', margin: '0 0 10px 0', lineHeight: 1.35 }}>
                   Define cuántos sellos de su cartilla debe acumular el cliente en la app móvil o mostrador para canjear este premio.
                 </p>
@@ -9950,8 +9731,8 @@ export default function POSView({
                     onChange={(e) => {
                       const pts = parseInt(e.target.value, 10) || 0;
                       const calculatedUsd = (pts * (config.pointValueUsd || 0.05)).toFixed(2);
-                      setRewardProposalForm({ 
-                        ...rewardProposalForm, 
+                      setRewardProposalForm({
+                        ...rewardProposalForm,
                         pointsCost: e.target.value,
                         nominalValueUsd: calculatedUsd
                       });
@@ -10154,6 +9935,7 @@ export default function POSView({
                     }}
                   >
                     Total (100%)
+                    Total (100%)
                   </button>
                   <button
                     type="button"
@@ -10245,7 +10027,7 @@ export default function POSView({
         return (
           <div className="modal-overlay" onClick={() => setSelectedPendingRedemption(null)}>
             <div className="modal-dialog" onClick={(e) => e.stopPropagation()} style={{ maxWidth: '640px', width: '100%', padding: 'clamp(16px, 3vw, 24px)', boxSizing: 'border-box', overflowX: 'hidden' }}>
-              
+
               {/* Modal Header */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'start', borderBottom: '1px solid var(--border-subtle)', paddingBottom: '12px', marginBottom: '16px' }}>
                 <div>
@@ -10257,7 +10039,7 @@ export default function POSView({
                     {selectedStore.name} • Solicitud ID: #{req.id} • Ref: {req.voucherCode}
                   </p>
                 </div>
-                <button 
+                <button
                   onClick={() => setSelectedPendingRedemption(null)}
                   style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', padding: '4px' }}
                 >
@@ -10267,7 +10049,7 @@ export default function POSView({
 
               {/* Client & Requested Reward Header Grid */}
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '12px', marginBottom: '16px' }}>
-                <div style={{ background: '#FAF8F5', padding: '12px 14px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)' }}>
+                <div style={{ background: '#F8FAFC', padding: '12px 14px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)' }}>
                   <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 700 }}>
                     Cliente Solicitante
                   </div>
@@ -10282,7 +10064,7 @@ export default function POSView({
                   </div>
                 </div>
 
-                <div style={{ background: '#FAF8F5', padding: '12px 14px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)' }}>
+                <div style={{ background: '#F8FAFC', padding: '12px 14px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)' }}>
                   <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 700 }}>
                     Saldo a Sumar a la Compra
                   </div>
@@ -10385,7 +10167,7 @@ export default function POSView({
 
               {/* Point Balance Impact */}
               <div style={{
-                background: '#FAF4EE',
+                background: '#FDF2F4',
                 border: '1.5px solid var(--c-primary)',
                 borderRadius: 'var(--radius-md)',
                 padding: '12px 16px',
@@ -10402,60 +10184,60 @@ export default function POSView({
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px solid var(--border-subtle)', paddingTop: '6px' }}>
                   <span style={{ fontWeight: 800, color: 'var(--c-primary)' }}>Nuevo saldo en este local:</span>
-                  <strong style={{fontSize:`0.96rem`,color:`var(--c-primary)`}}>
-                    US${(Math.max(0,clientStorePts-req.pointsCost)*config.pointValueUsd).toFixed(2)}
+                  <strong style={{ fontSize: `0.96rem`, color: `var(--c-primary)` }}>
+                    US${(Math.max(0, clientStorePts - req.pointsCost) * config.pointValueUsd).toFixed(2)}
                   </strong>
                 </div>
               </div>
               {
                 showRejectForm ? (
                   <div
-                    style={{background:`#FFF1F2`,border:`1px solid #FECDD3`,padding:`14px`,borderRadius:`var(--radius-md)`,marginBottom:`14px`}}
+                    style={{ background: `#FFF1F2`, border: `1px solid #FECDD3`, padding: `14px`, borderRadius: `var(--radius-md)`, marginBottom: `14px` }}
                   >
-                    <label className="form-label" style={{color:`#9F1239`,fontWeight:800}}>Motivo del Rechazo de Canje</label>
+                    <label className="form-label" style={{ color: `#9F1239`, fontWeight: 800 }}>Motivo del Rechazo de Canje</label>
                     <input
                       type="text"
                       className="form-input"
                       placeholder="Ej. Saldo insuficiente o inconsistencia en facturas"
                       value={rejectionReasonInput}
-                      onChange={e=>setRejectionReasonInput(e.target.value)}
-                      style={{marginBottom:`10px`}}
+                      onChange={e => setRejectionReasonInput(e.target.value)}
+                      style={{ marginBottom: `10px` }}
                     />
-                    <div style={{display:`flex`,gap:`8px`}}>
+                    <div style={{ display: `flex`, gap: `8px` }}>
                       <button
                         type="button"
-                        onClick={()=>setShowRejectForm(false)}
+                        onClick={() => setShowRejectForm(false)}
                         className="btn btn-secondary"
-                        style={{flex:1}}
+                        style={{ flex: 1 }}
                       >
                         Cancelar
                       </button>
                       <button
                         type="button"
-                        onClick={()=>handleRejectPendingRedemption(req)}
+                        onClick={() => handleRejectPendingRedemption(req)}
                         className="btn btn-danger"
-                        style={{flex:1}}
+                        style={{ flex: 1 }}
                       >
                         Confirmar Rechazo
                       </button>
                     </div>
                   </div>
                 ) : (
-                  <div style={{display:`flex`,gap:`10px`,flexWrap:`wrap`,width:`100%`,boxSizing:`border-box`}}>
+                  <div style={{ display: `flex`, gap: `10px`, flexWrap: `wrap`, width: `100%`, boxSizing: `border-box` }}>
                     <button
                       type="button"
-                      onClick={()=>setShowRejectForm(true)}
+                      onClick={() => setShowRejectForm(true)}
                       className="btn btn-danger"
-                      style={{flex:`1 1 140px`,padding:`12px`,boxSizing:`border-box`,whiteSpace:`normal`,textAlign:`center`}}
+                      style={{ flex: `1 1 140px`, padding: `12px`, boxSizing: `border-box`, whiteSpace: `normal`, textAlign: `center` }}
                     >
                       Rechazar Solicitud
                     </button>
                     <button
                       type="button"
                       disabled={!hasSufficientPts}
-                      onClick={()=>handleApprovePendingRedemption(req)}
+                      onClick={() => handleApprovePendingRedemption(req)}
                       className="btn btn-accent"
-                      style={{flex:`2 1 220px`,padding:`12px`,fontSize:`0.94rem`,fontWeight:800,display:`flex`,alignItems:`center`,justifyContent:`center`,gap:`8px`,boxSizing:`border-box`,whiteSpace:`normal`,textAlign:`center`}}
+                      style={{ flex: `2 1 220px`, padding: `12px`, fontSize: `0.94rem`, fontWeight: 800, display: `flex`, alignItems: `center`, justifyContent: `center`, gap: `8px`, boxSizing: `border-box`, whiteSpace: `normal`, textAlign: `center` }}
                     >
                       <CheckCircle2 size={18} />
                       <span>✓ Aprobar y Sumar Saldo (+US${req.nominalValueUsd?.toFixed(2)})</span>
@@ -10468,312 +10250,312 @@ export default function POSView({
         );
       })()}
       {
-        showClientStampsHistoryModal&&identifiedClient && (
-          <div className="modal-overlay" onClick={()=>setShowClientStampsHistoryModal(false)}>
-          <div
-            className="modal-dialog"
-            onClick={e=>e.stopPropagation()}
-            style={{maxWidth:`640px`,width:`92%`,maxHeight:`88vh`,display:`flex`,flexDirection:`column`,padding:`0`,overflow:`hidden`}}
-          >
+        showClientStampsHistoryModal && identifiedClient && (
+          <div className="modal-overlay" onClick={() => setShowClientStampsHistoryModal(false)}>
             <div
-              style={{padding:`18px 22px`,borderBottom:`1px solid var(--border-subtle)`,background:`#FFFFFF`,display:`flex`,alignItems:`center`,justifyContent:`space-between`}}
+              className="modal-dialog"
+              onClick={e => e.stopPropagation()}
+              style={{ maxWidth: `640px`, width: `92%`, maxHeight: `88vh`, display: `flex`, flexDirection: `column`, padding: `0`, overflow: `hidden` }}
             >
-              <div style={{display:`flex`,alignItems:`center`,gap:`10px`}}>
-                <div
-                  style={{width:`38px`,height:`38px`,borderRadius:`10px`,background:`#F6F3FF`,color:`var(--c-primary)`,display:`flex`,alignItems:`center`,justifyContent:`center`}}
-                >
-                  <History size={20} />
-                </div>
-                <div>
-                  <h3 style={{margin:0,fontSize:`1.15rem`,fontWeight:800}}>Historial de Sellos del Cliente</h3>
-                  <div style={{fontSize:`0.78rem`,color:`var(--text-muted)`}}>
-                    Auditoría de sellos y canjes aprobados en 
-                    <strong>{safeStore.name}</strong>
+              <div
+                style={{ padding: `18px 22px`, borderBottom: `1px solid var(--border-subtle)`, background: `#FFFFFF`, display: `flex`, alignItems: `center`, justifyContent: `space-between` }}
+              >
+                <div style={{ display: `flex`, alignItems: `center`, gap: `10px` }}>
+                  <div
+                    style={{ width: `38px`, height: `38px`, borderRadius: `10px`, background: `#F6F3FF`, color: `var(--c-primary)`, display: `flex`, alignItems: `center`, justifyContent: `center` }}
+                  >
+                    <History size={20} />
+                  </div>
+                  <div>
+                    <h3 style={{ margin: 0, fontSize: `1.15rem`, fontWeight: 800 }}>Historial de Sellos del Cliente</h3>
+                    <div style={{ fontSize: `0.78rem`, color: `var(--text-muted)` }}>
+                      Auditoría de sellos y canjes aprobados en
+                      <strong>{safeStore.name}</strong>
+                    </div>
                   </div>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setShowClientStampsHistoryModal(false)}
+                  style={{ background: `none`, border: `none`, color: `var(--text-muted)`, cursor: `pointer`, padding: `4px` }}
+                >
+                  <X size={20} />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={()=>setShowClientStampsHistoryModal(false)}
-                style={{background:`none`,border:`none`,color:`var(--text-muted)`,cursor:`pointer`,padding:`4px`}}
+              <div
+                style={{ padding: `14px 22px`, background: `#FFFDF5`, borderBottom: `1px solid #FDE68A`, display: `flex`, alignItems: `center`, justifyContent: `space-between`, flexWrap: `wrap`, gap: `12px` }}
               >
-                <X size={20} />
-              </button>
-            </div>
-            <div
-              style={{padding:`14px 22px`,background:`#FFFDF5`,borderBottom:`1px solid #FDE68A`,display:`flex`,alignItems:`center`,justifyContent:`space-between`,flexWrap:`wrap`,gap:`12px`}}
-            >
-              <div>
-                <div style={{display:`flex`,alignItems:`center`,gap:`8px`}}>
-                  <strong style={{fontSize:`1.02rem`,color:`var(--text-main)`}}>{identifiedClient.name}</strong>
-                  <span className="badge badge-primary">{identifiedClient.tier||`Cliente`}</span>
-                </div>
-                <div style={{fontSize:`0.76rem`,color:`var(--text-muted)`,marginTop:`2px`}}>
-                  Cédula: 
-                  <strong>{identifiedClient.docId||identifiedClient.cedula||`N/A`}</strong>
-                   • Tlf: 
-                  {identifiedClient.phone||`N/A`}
-                </div>
-              </div>
-              {
-                (() => {
-                let e=(identifiedClient.loyaltyCards||[]).find(e=>isMatchStore(e.storeId,safeStore.id,e.storeName,safeStore.name)),t=e?Number(e.currentStamps||0):0,n=Number(e?e.stampsTarget||safeStore.stampsTarget||6:safeStore.stampsTarget||6);
-                return (
-                <div
-                style={{background:`#FFFFFF`,border:`1.5px solid #F59E0B`,borderRadius:`8px`,padding:`6px 12px`,textAlign:`right`}}
-                >
-                <div style={{fontSize:`0.68rem`,color:`#92400E`,fontWeight:700,textTransform:`uppercase`}}>Saldo en Tarjeta Activa</div>
-                <div style={{fontSize:`1.1rem`,fontWeight:900,color:`#B45309`}}>{t} de {n} sellos</div>
-                </div>
-                );
-                })()
-              }
-            </div>
-            <div style={{padding:`18px 22px`,overflowY:`auto`,flex:1,maxHeight:`55vh`}}>
-              {
-                clientStoreStampHistory.length===0 ? (
-                <div
-                style={{padding:`36px 20px`,textAlign:`center`,background:`#F9FAFB`,borderRadius:`var(--radius-sm)`,border:`1px dashed var(--border-subtle)`}}
-                >
-                <div
-                style={{width:`48px`,height:`48px`,borderRadius:`50%`,background:`#EEF2FF`,color:`#4F46E5`,display:`flex`,alignItems:`center`,justifyContent:`center`,margin:`0 auto 12px`}}
-                >
-                <ShieldCheck size={24} />
-                </div>
-                <h4 style={{fontSize:`0.98rem`,fontWeight:700,marginBottom:`6px`,color:`var(--text-main)`}}>
-                Sin sellos registrados aún en este local
-                </h4>
-                <p
-                style={{fontSize:`0.82rem`,color:`var(--text-muted)`,maxWidth:`420px`,margin:`0 auto`,lineHeight:1.5}}
-                >
-                Cada vez que el cliente escanee su código QR en mostrador o registre una compra elegible, los sellos aprobados quedarán auditados aquí con fecha, hora y cajero responsable para seguridad y transparencia mutua.
-                </p>
-                </div>
-                ) : (
-                <div style={{display:`flex`,flexDirection:`column`,gap:`10px`}}>
-                <div
-                style={{fontSize:`0.78rem`,color:`var(--text-muted)`,marginBottom:`4px`,fontWeight:700,textTransform:`uppercase`,letterSpacing:`0.04em`}}
-                >
-                {clientStoreStampHistory.length}
-                
-                {clientStoreStampHistory.length===1?`registro de auditoría`:`registros de auditoría`}
-                </div>
-                {
-                clientStoreStampHistory.map(
-                (e, t) => {
-                let n=e.type===`CANJE_PREMIO`;
-                return (
-                <div
-                key={e.id||t}
-                style={{background:n?`#FFFBEB`:`#FFFFFF`,border:n?`1.5px solid #FDE68A`:`1px solid var(--border-subtle)`,borderRadius:`10px`,padding:`12px 16px`,display:`flex`,alignItems:`center`,justifyContent:`space-between`,gap:`12px`,boxShadow:`0 1px 3px rgba(0,0,0,0.02)`}}
-                >
-                <div style={{display:`flex`,alignItems:`center`,gap:`12px`}}>
-                <div
-                style={{width:`38px`,height:`38px`,borderRadius:`10px`,background:n?`#FEF3C7`:`#DCFCE7`,color:n?`#B45309`:`#166534`,display:`flex`,alignItems:`center`,justifyContent:`center`,fontSize:`1.15rem`,flexShrink:0}}
-                >
-                {n?`🎁`:`⭐`}
-                </div>
                 <div>
-                <div style={{display:`flex`,alignItems:`center`,gap:`8px`,flexWrap:`wrap`}}>
-                <strong style={{fontSize:`0.9rem`,color:`var(--text-main)`}}>{e.title}</strong>
-                <span
-                style={{fontSize:`0.68rem`,fontWeight:800,padding:`2px 8px`,borderRadius:`12px`,background:`#DCFCE7`,color:`#166534`}}
-                >
-                ✓ Aprobado
-                </span>
-                </div>
-                <div
-                style={{fontSize:`0.76rem`,color:`var(--text-muted)`,marginTop:`3px`,display:`flex`,gap:`10px`,flexWrap:`wrap`}}
-                >
-                <span>📅 {e.date}</span>
-                <span>
-                👤 Por:
-                <strong>{e.authorizedBy}</strong>
-                </span>
-                {
-                e.reference && (
-                <span>
-                Ref:
-                <code>{e.reference}</code>
-                </span>
-                )
-                }
+                  <div style={{ display: `flex`, alignItems: `center`, gap: `8px` }}>
+                    <strong style={{ fontSize: `1.02rem`, color: `var(--text-main)` }}>{identifiedClient.name}</strong>
+                    <span className="badge badge-primary">{identifiedClient.tier || `Cliente`}</span>
+                  </div>
+                  <div style={{ fontSize: `0.76rem`, color: `var(--text-muted)`, marginTop: `2px` }}>
+                    Cédula:
+                    <strong>{identifiedClient.docId || identifiedClient.cedula || `N/A`}</strong>
+                    • Tlf:
+                    {identifiedClient.phone || `N/A`}
+                  </div>
                 </div>
                 {
-                e.notes && (
-                <div style={{fontSize:`0.72rem`,color:`var(--text-dim)`,fontStyle:`italic`,marginTop:`2px`}}>{e.notes}</div>
-                )
+                  (() => {
+                    let e = (identifiedClient.loyaltyCards || []).find(e => isMatchStore(e.storeId, safeStore.id, e.storeName, safeStore.name)), t = e ? Number(e.currentStamps || 0) : 0, n = Number(e ? e.stampsTarget || safeStore.stampsTarget || 6 : safeStore.stampsTarget || 6);
+                    return (
+                      <div
+                        style={{ background: `#FFFFFF`, border: `1.5px solid #F59E0B`, borderRadius: `8px`, padding: `6px 12px`, textAlign: `right` }}
+                      >
+                        <div style={{ fontSize: `0.68rem`, color: `#92400E`, fontWeight: 700, textTransform: `uppercase` }}>Saldo en Tarjeta Activa</div>
+                        <div style={{ fontSize: `1.1rem`, fontWeight: 900, color: `#B45309` }}>{t} de {n} sellos</div>
+                      </div>
+                    );
+                  })()
                 }
-                </div>
-                </div>
-                <div style={{textAlign:`right`,flexShrink:0}}>
-                <div style={{fontSize:`1.05rem`,fontWeight:900,color:n?`#D97706`:`#166534`}}>
-                {n?`${e.stampsDelta} sellos`:`+1 sello`}
-                </div>
+              </div>
+              <div style={{ padding: `18px 22px`, overflowY: `auto`, flex: 1, maxHeight: `55vh` }}>
                 {
-                e.stampsAfter!==null&&e.stampsAfter!==undefined && (
-                <div style={{fontSize:`0.70rem`,color:`var(--text-muted)`,fontWeight:600}}>Total tras acción: {e.stampsAfter}</div>
-                )
+                  clientStoreStampHistory.length === 0 ? (
+                    <div
+                      style={{ padding: `36px 20px`, textAlign: `center`, background: `#F9FAFB`, borderRadius: `var(--radius-sm)`, border: `1px dashed var(--border-subtle)` }}
+                    >
+                      <div
+                        style={{ width: `48px`, height: `48px`, borderRadius: `50%`, background: `#EEF2FF`, color: `#4F46E5`, display: `flex`, alignItems: `center`, justifyContent: `center`, margin: `0 auto 12px` }}
+                      >
+                        <ShieldCheck size={24} />
+                      </div>
+                      <h4 style={{ fontSize: `0.98rem`, fontWeight: 700, marginBottom: `6px`, color: `var(--text-main)` }}>
+                        Sin sellos registrados aún en este local
+                      </h4>
+                      <p
+                        style={{ fontSize: `0.82rem`, color: `var(--text-muted)`, maxWidth: `420px`, margin: `0 auto`, lineHeight: 1.5 }}
+                      >
+                        Cada vez que el cliente escanee su código QR en mostrador o registre una compra elegible, los sellos aprobados quedarán auditados aquí con fecha, hora y cajero responsable para seguridad y transparencia mutua.
+                      </p>
+                    </div>
+                  ) : (
+                    <div style={{ display: `flex`, flexDirection: `column`, gap: `10px` }}>
+                      <div
+                        style={{ fontSize: `0.78rem`, color: `var(--text-muted)`, marginBottom: `4px`, fontWeight: 700, textTransform: `uppercase`, letterSpacing: `0.04em` }}
+                      >
+                        {clientStoreStampHistory.length}
+
+                        {clientStoreStampHistory.length === 1 ? `registro de auditoría` : `registros de auditoría`}
+                      </div>
+                      {
+                        clientStoreStampHistory.map(
+                          (e, t) => {
+                            let n = e.type === `CANJE_PREMIO`;
+                            return (
+                              <div
+                                key={e.id || t}
+                                style={{ background: n ? `#FFFBEB` : `#FFFFFF`, border: n ? `1.5px solid #FDE68A` : `1px solid var(--border-subtle)`, borderRadius: `10px`, padding: `12px 16px`, display: `flex`, alignItems: `center`, justifyContent: `space-between`, gap: `12px`, boxShadow: `0 1px 3px rgba(0,0,0,0.02)` }}
+                              >
+                                <div style={{ display: `flex`, alignItems: `center`, gap: `12px` }}>
+                                  <div
+                                    style={{ width: `38px`, height: `38px`, borderRadius: `10px`, background: n ? `#FEF3C7` : `#DCFCE7`, color: n ? `#B45309` : `#166534`, display: `flex`, alignItems: `center`, justifyContent: `center`, fontSize: `1.15rem`, flexShrink: 0 }}
+                                  >
+                                    {n ? `🎁` : `⭐`}
+                                  </div>
+                                  <div>
+                                    <div style={{ display: `flex`, alignItems: `center`, gap: `8px`, flexWrap: `wrap` }}>
+                                      <strong style={{ fontSize: `0.9rem`, color: `var(--text-main)` }}>{e.title}</strong>
+                                      <span
+                                        style={{ fontSize: `0.68rem`, fontWeight: 800, padding: `2px 8px`, borderRadius: `12px`, background: `#DCFCE7`, color: `#166534` }}
+                                      >
+                                        ✓ Aprobado
+                                      </span>
+                                    </div>
+                                    <div
+                                      style={{ fontSize: `0.76rem`, color: `var(--text-muted)`, marginTop: `3px`, display: `flex`, gap: `10px`, flexWrap: `wrap` }}
+                                    >
+                                      <span>📅 {e.date}</span>
+                                      <span>
+                                        👤 Por:
+                                        <strong>{e.authorizedBy}</strong>
+                                      </span>
+                                      {
+                                        e.reference && (
+                                          <span>
+                                            Ref:
+                                            <code>{e.reference}</code>
+                                          </span>
+                                        )
+                                      }
+                                    </div>
+                                    {
+                                      e.notes && (
+                                        <div style={{ fontSize: `0.72rem`, color: `var(--text-dim)`, fontStyle: `italic`, marginTop: `2px` }}>{e.notes}</div>
+                                      )
+                                    }
+                                  </div>
+                                </div>
+                                <div style={{ textAlign: `right`, flexShrink: 0 }}>
+                                  <div style={{ fontSize: `1.05rem`, fontWeight: 900, color: n ? `#D97706` : `#166534` }}>
+                                    {n ? `${e.stampsDelta} sellos` : `+1 sello`}
+                                  </div>
+                                  {
+                                    e.stampsAfter !== null && e.stampsAfter !== undefined && (
+                                      <div style={{ fontSize: `0.70rem`, color: `var(--text-muted)`, fontWeight: 600 }}>Total tras acción: {e.stampsAfter}</div>
+                                    )
+                                  }
+                                </div>
+                              </div>
+                            );
+                          }
+                        )
+                      }
+                    </div>
+                  )
                 }
-                </div>
-                </div>
-                );
-                }
-                )
-                }
-                </div>
-                )
-              }
-            </div>
-            <div
-              style={{padding:`14px 22px`,borderTop:`1px solid var(--border-subtle)`,background:`#F9FAFB`,display:`flex`,justifyContent:`flex-end`}}
-            >
-              <button
-                type="button"
-                onClick={()=>setShowClientStampsHistoryModal(false)}
-                className="btn btn-primary"
-                style={{padding:`8px 20px`,fontSize:`0.86rem`}}
+              </div>
+              <div
+                style={{ padding: `14px 22px`, borderTop: `1px solid var(--border-subtle)`, background: `#F9FAFB`, display: `flex`, justifyContent: `flex-end` }}
               >
-                Cerrar Historial
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setShowClientStampsHistoryModal(false)}
+                  className="btn btn-primary"
+                  style={{ padding: `8px 20px`, fontSize: `0.86rem` }}
+                >
+                  Cerrar Historial
+                </button>
+              </div>
             </div>
           </div>
-        </div>
         )
       }
       {
         showStoreQrModal && (
-          <div className="modal-overlay" onClick={()=>setShowStoreQrModal(false)}>
-          <div
-            className="modal-dialog"
-            onClick={e=>e.stopPropagation()}
-            style={{maxWidth:`420px`,padding:`24px`,textAlign:`center`}}
-          >
-            <div style={{display:`flex`,justifyContent:`space-between`,alignItems:`center`,marginBottom:`14px`}}>
-              <div style={{display:`flex`,alignItems:`center`,gap:`6px`}}>
-                <Store size={18} color="var(--c-primary)" />
-                <h3 style={{fontSize:`1.15rem`,fontWeight:800}}>QR de Mostrador para Canje de Saldo</h3>
+          <div className="modal-overlay" onClick={() => setShowStoreQrModal(false)}>
+            <div
+              className="modal-dialog"
+              onClick={e => e.stopPropagation()}
+              style={{ maxWidth: `420px`, padding: `24px`, textAlign: `center` }}
+            >
+              <div style={{ display: `flex`, justifyContent: `space-between`, alignItems: `center`, marginBottom: `14px` }}>
+                <div style={{ display: `flex`, alignItems: `center`, gap: `6px` }}>
+                  <Store size={18} color="var(--c-primary)" />
+                  <h3 style={{ fontSize: `1.15rem`, fontWeight: 800 }}>QR de Mostrador para Canje de Saldo</h3>
+                </div>
+                <button
+                  onClick={() => setShowStoreQrModal(false)}
+                  style={{ background: `none`, border: `none`, color: `var(--text-muted)`, cursor: `pointer` }}
+                >
+                  <X size={18} />
+                </button>
               </div>
-              <button
-                onClick={()=>setShowStoreQrModal(false)}
-                style={{background:`none`,border:`none`,color:`var(--text-muted)`,cursor:`pointer`}}
-              >
-                <X size={18} />
-              </button>
-            </div>
-            <div style={{marginBottom:`14px`}}>
-              <strong style={{fontSize:`1.05rem`,color:`var(--c-primary)`}}>{safeStore.name}</strong>
-              <div style={{fontSize:`0.78rem`,color:`var(--text-muted)`}}>
-                {safeStore.address||`Caracas, Venezuela`}
-                 • ID: 
-                <code>{safeStore.id}</code>
+              <div style={{ marginBottom: `14px` }}>
+                <strong style={{ fontSize: `1.05rem`, color: `var(--c-primary)` }}>{safeStore.name}</strong>
+                <div style={{ fontSize: `0.78rem`, color: `var(--text-muted)` }}>
+                  {safeStore.address || `Caracas, Venezuela`}
+                  • ID:
+                  <code>{safeStore.id}</code>
+                </div>
               </div>
-            </div>
-            {
-              (() => {
-              let e=`${window.location.origin}/?store=${safeStore.id}&action=redeem`;
-              return (
-              <div>
-              <div
-              style={{background:`#FAF8F5`,padding:`20px`,borderRadius:`16px`,border:`2px dashed var(--c-primary)`,display:`inline-block`,marginBottom:`14px`}}
-              >
-              <QRCodeDisplay value={e} size={190} darkColor="#080018" lightColor="#FAF8F5" />
-              <div
-              style={{marginTop:`10px`,fontWeight:800,fontSize:`0.84rem`,letterSpacing:`0.05em`,color:`var(--text-main)`}}
-              >
-              ID: {safeStore.id}
+              {
+                (() => {
+                  let e = `${window.location.origin}/?store=${safeStore.id}&action=redeem`;
+                  return (
+                    <div>
+                      <div
+                        style={{ background: `#F8FAFC`, padding: `20px`, borderRadius: `16px`, border: `2px dashed var(--c-primary)`, display: `inline-block`, marginBottom: `14px` }}
+                      >
+                        <QRCodeDisplay value={e} size={190} darkColor="#080018" lightColor="#F8FAFC" />
+                        <div
+                          style={{ marginTop: `10px`, fontWeight: 800, fontSize: `0.84rem`, letterSpacing: `0.05em`, color: `var(--text-main)` }}
+                        >
+                          ID: {safeStore.id}
+                        </div>
+                      </div>
+                      <p style={{ fontSize: `0.78rem`, color: `var(--text-muted)`, lineHeight: 1.45, marginBottom: `14px` }}>
+                        Exhibe este código QR en el mostrador o caja registradora. El cliente lo escanea desde su teléfono para registrar su visita, sellar su tarjeta y canjear sus recompensas.
+                      </p>
+                      <div style={{ display: `flex`, gap: `8px`, marginBottom: `14px` }}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard.writeText(e);
+                            onNotify('¡Enlace de canje copiado al portapapeles!', 'success');
+                          }}
+                          className="btn btn-secondary"
+                          style={{ flex: 1, padding: `8px`, fontSize: `0.78rem`, display: `flex`, alignItems: `center`, justifyContent: `center`, gap: `5px` }}
+                        >
+                          <Copy size={13} />
+                          <span>Copiar Enlace</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => window.open(e, `_blank`)}
+                          className="btn btn-secondary"
+                          style={{ flex: 1, padding: `8px`, fontSize: `0.78rem`, display: `flex`, alignItems: `center`, justifyContent: `center`, gap: `5px` }}
+                        >
+                          <ExternalLink size={13} />
+                          <span>Probar en Otra Pestaña</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()
+              }
+              <div style={{ display: `flex`, gap: `8px` }}>
+                <button type="button" onClick={() => window.print()} className="btn btn-secondary" style={{ flex: 1 }}>
+                  <Printer size={15} />
+                  <span>Imprimir QR</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowStoreQrModal(false)}
+                  className="btn btn-accent"
+                  style={{ flex: 1 }}
+                >
+                  <span>Cerrar</span>
+                </button>
               </div>
-              </div>
-              <p style={{fontSize:`0.78rem`,color:`var(--text-muted)`,lineHeight:1.45,marginBottom:`14px`}}>
-              Exhibe este código QR en el mostrador o caja registradora. El cliente lo escanea desde su teléfono para registrar su visita, sellar su tarjeta y canjear sus recompensas.
-              </p>
-              <div style={{display:`flex`,gap:`8px`,marginBottom:`14px`}}>
-              <button
-              type="button"
-              onClick={() => {
-                navigator.clipboard.writeText(e);
-                onNotify('¡Enlace de canje copiado al portapapeles!', 'success');
-              }}
-              className="btn btn-secondary"
-              style={{flex:1,padding:`8px`,fontSize:`0.78rem`,display:`flex`,alignItems:`center`,justifyContent:`center`,gap:`5px`}}
-              >
-              <Copy size={13} />
-              <span>Copiar Enlace</span>
-              </button>
-              <button
-              type="button"
-              onClick={()=>window.open(e,`_blank`)}
-              className="btn btn-secondary"
-              style={{flex:1,padding:`8px`,fontSize:`0.78rem`,display:`flex`,alignItems:`center`,justifyContent:`center`,gap:`5px`}}
-              >
-              <ExternalLink size={13} />
-              <span>Probar en Otra Pestaña</span>
-              </button>
-              </div>
-              </div>
-              );
-              })()
-            }
-            <div style={{display:`flex`,gap:`8px`}}>
-              <button type="button" onClick={()=>window.print()} className="btn btn-secondary" style={{flex:1}}>
-                <Printer size={15} />
-                <span>Imprimir QR</span>
-              </button>
-              <button
-                type="button"
-                onClick={()=>setShowStoreQrModal(false)}
-                className="btn btn-accent"
-                style={{flex:1}}
-              >
-                <span>Cerrar</span>
-              </button>
             </div>
           </div>
-        </div>
         )
       }
       {
         showPosCameraScanner && (
-          <div className="modal-overlay" onClick={()=>setShowPosCameraScanner(false)}>
-          <div
-            className="modal-dialog"
-            onClick={e=>e.stopPropagation()}
-            style={{padding:`24px`,borderRadius:`24px`,maxWidth:`440px`,background:`#FFFFFF`,maxHeight:`90vh`,overflowY:`auto`}}
-          >
-            <div style={{display:`flex`,justifyContent:`space-between`,alignItems:`center`,marginBottom:`14px`}}>
-              <div style={{display:`flex`,alignItems:`center`,gap:`8px`}}>
-                <Camera size={18} color="var(--c-primary)" />
-                <h3 style={{fontSize:`1.15rem`,fontWeight:800}}>Escanear QR del Cliente</h3>
+          <div className="modal-overlay" onClick={() => setShowPosCameraScanner(false)}>
+            <div
+              className="modal-dialog"
+              onClick={e => e.stopPropagation()}
+              style={{ padding: `24px`, borderRadius: `24px`, maxWidth: `440px`, background: `#FFFFFF`, maxHeight: `90vh`, overflowY: `auto` }}
+            >
+              <div style={{ display: `flex`, justifyContent: `space-between`, alignItems: `center`, marginBottom: `14px` }}>
+                <div style={{ display: `flex`, alignItems: `center`, gap: `8px` }}>
+                  <Camera size={18} color="var(--c-primary)" />
+                  <h3 style={{ fontSize: `1.15rem`, fontWeight: 800 }}>Escanear QR del Cliente</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowPosCameraScanner(false)}
+                  style={{ background: `none`, border: `none`, color: `var(--text-muted)`, cursor: `pointer` }}
+                >
+                  <X size={18} />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={()=>setShowPosCameraScanner(false)}
-                style={{background:`none`,border:`none`,color:`var(--text-muted)`,cursor:`pointer`}}
-              >
-                <X size={18} />
-              </button>
-            </div>
-            <p style={{fontSize:`0.8rem`,color:`var(--text-muted)`,marginBottom:`14px`,lineHeight:1.45}}>
-              Apunta la cámara del terminal al código QR en el teléfono del cliente o a su tarjeta física.
-            </p>
-            <QRCameraScanner
-              onScanSuccess={handlePosClientQrScan}
-              title="Apunta al QR del Cliente"
-              subtitle="Enfoca la tarjeta o pantalla del socio"
-              onNotify={onNotify}
-            />
-            <div style={{marginTop:`16px`,textAlign:`center`}}>
-              <button
-                type="button"
-                onClick={()=>setShowPosCameraScanner(false)}
-                className="btn btn-secondary"
-                style={{width:`100%`,padding:`10px`}}
-              >
-                Cancelar
-              </button>
+              <p style={{ fontSize: `0.8rem`, color: `var(--text-muted)`, marginBottom: `14px`, lineHeight: 1.45 }}>
+                Apunta la cámara del terminal al código QR en el teléfono del cliente o a su tarjeta física.
+              </p>
+              <QRCameraScanner
+                onScanSuccess={handlePosClientQrScan}
+                title="Apunta al QR del Cliente"
+                subtitle="Enfoca la tarjeta o pantalla del socio"
+                onNotify={onNotify}
+              />
+              <div style={{ marginTop: `16px`, textAlign: `center` }}>
+                <button
+                  type="button"
+                  onClick={() => setShowPosCameraScanner(false)}
+                  className="btn btn-secondary"
+                  style={{ width: `100%`, padding: `10px` }}
+                >
+                  Cancelar
+                </button>
+              </div>
             </div>
           </div>
-        </div>
         )
       }
       {
@@ -10806,7 +10588,7 @@ export default function POSView({
                 </div>
 
                 <div style={{
-                  background: '#FAF8F5',
+                  background: '#F8FAFC',
                   border: '1.5px solid #EDE2D5',
                   borderRadius: '16px',
                   padding: '16px',
@@ -10886,7 +10668,7 @@ export default function POSView({
       }
       <StoreOnboardingModal
         isOpen={showStoreOnboarding}
-        onClose={()=>setShowStoreOnboarding(false)}
+        onClose={() => setShowStoreOnboarding(false)}
         storeName={safeStore.name}
         onConfigureCard={() => {
           setShowStoreOnboarding(false);
@@ -10894,227 +10676,227 @@ export default function POSView({
         }}
       />
       {
-        showStoreProfileModal&&currentStoreObj && (
+        showStoreProfileModal && currentStoreObj && (
           <StoreProfileModal
-          isOpen={showStoreProfileModal}
-          onClose={()=>setShowStoreProfileModal(false)}
-          store={currentStoreObj}
-          stores={stores}
-          setStores={setStores}
-          config={config}
-          onNotify={onNotify}
-          initialTab="STAMPS"
-          isMandatoryFirstTime={!isCardConfigured}
-        />
+            isOpen={showStoreProfileModal}
+            onClose={() => setShowStoreProfileModal(false)}
+            store={currentStoreObj}
+            stores={stores}
+            setStores={setStores}
+            config={config}
+            onNotify={onNotify}
+            initialTab="STAMPS"
+            isMandatoryFirstTime={!isCardConfigured}
+          />
         )
       }
       {
         promoToEnd && (
           <div
-          className="modal-overlay"
-          onClick={() => { if (!isEndingPromo) setPromoToEnd(null); }}
-          style={{position:`fixed`,inset:0,backgroundColor:`rgba(15, 23, 42, 0.65)`,backdropFilter:`blur(4px)`,display:`flex`,alignItems:`center`,justifyContent:`center`,zIndex:1e4,padding:`16px`}}
-        >
-          <div
-            className="modal-dialog"
-            onClick={e=>e.stopPropagation()}
-            style={{padding:`24px`,borderRadius:`20px`,maxWidth:`480px`,width:`100%`,background:`#FFFFFF`,boxShadow:`0 25px 50px -12px rgba(0, 0, 0, 0.25)`,position:`relative`,border:`1px solid #F1F5F9`}}
+            className="modal-overlay"
+            onClick={() => { if (!isEndingPromo) setPromoToEnd(null); }}
+            style={{ position: `fixed`, inset: 0, backgroundColor: `rgba(15, 23, 42, 0.65)`, backdropFilter: `blur(4px)`, display: `flex`, alignItems: `center`, justifyContent: `center`, zIndex: 1e4, padding: `16px` }}
           >
-            <div style={{display:`flex`,justifyContent:`space-between`,alignItems:`flex-start`,marginBottom:`14px`}}>
-              <div style={{display:`flex`,alignItems:`center`,gap:`10px`}}>
-                <div
-                  style={{width:`42px`,height:`42px`,borderRadius:`12px`,background:`#FEE2E2`,display:`flex`,alignItems:`center`,justifyContent:`center`,flexShrink:0}}
-                >
-                  <AlertTriangle size={22} color="#DC2626" />
-                </div>
-                <div>
-                  <h3 style={{fontSize:`1.15rem`,fontWeight:800,color:`#1E293B`,margin:0,lineHeight:1.25}}>Finalizar Promoción</h3>
-                  <span style={{fontSize:`0.75rem`,color:`#64748B`,fontWeight:600}}>{currentStoreObj?.name||safeStore.name}</span>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => { if (!isEndingPromo) setPromoToEnd(null); }}
-                disabled={isEndingPromo}
-                style={{background:`#F1F5F9`,border:`none`,color:`#64748B`,cursor:isEndingPromo?`not-allowed`:`pointer`,width:`32px`,height:`32px`,borderRadius:`50%`,display:`flex`,alignItems:`center`,justifyContent:`center`}}
-                title="Cerrar"
-              >
-                <X size={16} />
-              </button>
-            </div>
             <div
-              style={{background:`#FAF8F5`,border:`1.5px solid #EDE2D5`,borderRadius:`14px`,padding:`14px 16px`,marginBottom:`16px`}}
+              className="modal-dialog"
+              onClick={e => e.stopPropagation()}
+              style={{ padding: `24px`, borderRadius: `20px`, maxWidth: `480px`, width: `100%`, background: `#FFFFFF`, boxShadow: `0 25px 50px -12px rgba(0, 0, 0, 0.25)`, position: `relative`, border: `1px solid #F1F5F9` }}
             >
-              <div style={{display:`flex`,alignItems:`center`,gap:`6px`,marginBottom:`6px`}}>
-                <span
-                  style={{fontSize:`0.68rem`,fontWeight:800,textTransform:`uppercase`,letterSpacing:`0.5px`,color:`#9C382A`,background:`#F7EFE8`,padding:`2px 8px`,borderRadius:`6px`}}
-                >
-                  Promoción a cerrar
-                </span>
-                {
-                  promoToEnd.discountPercent && (
-                  <span
-                  style={{fontSize:`0.68rem`,fontWeight:800,color:`#B45309`,background:`#FEF3C7`,padding:`2px 8px`,borderRadius:`6px`}}
+              <div style={{ display: `flex`, justifyContent: `space-between`, alignItems: `flex-start`, marginBottom: `14px` }}>
+                <div style={{ display: `flex`, alignItems: `center`, gap: `10px` }}>
+                  <div
+                    style={{ width: `42px`, height: `42px`, borderRadius: `12px`, background: `#FEE2E2`, display: `flex`, alignItems: `center`, justifyContent: `center`, flexShrink: 0 }}
                   >
-                  -{promoToEnd.discountPercent}%
+                    <AlertTriangle size={22} color="#DC2626" />
+                  </div>
+                  <div>
+                    <h3 style={{ fontSize: `1.15rem`, fontWeight: 800, color: `#1E293B`, margin: 0, lineHeight: 1.25 }}>Finalizar Promoción</h3>
+                    <span style={{ fontSize: `0.75rem`, color: `#64748B`, fontWeight: 600 }}>{currentStoreObj?.name || safeStore.name}</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => { if (!isEndingPromo) setPromoToEnd(null); }}
+                  disabled={isEndingPromo}
+                  style={{ background: `#F1F5F9`, border: `none`, color: `#64748B`, cursor: isEndingPromo ? `not-allowed` : `pointer`, width: `32px`, height: `32px`, borderRadius: `50%`, display: `flex`, alignItems: `center`, justifyContent: `center` }}
+                  title="Cerrar"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <div
+                style={{ background: `#F8FAFC`, border: `1.5px solid #EDE2D5`, borderRadius: `14px`, padding: `14px 16px`, marginBottom: `16px` }}
+              >
+                <div style={{ display: `flex`, alignItems: `center`, gap: `6px`, marginBottom: `6px` }}>
+                  <span
+                    style={{ fontSize: `0.68rem`, fontWeight: 800, textTransform: `uppercase`, letterSpacing: `0.5px`, color: `#70092B`, background: `#F7EFE8`, padding: `2px 8px`, borderRadius: `6px` }}
+                  >
+                    Promoción a cerrar
                   </span>
-                  )
-                }
-              </div>
-              <div style={{fontSize:`0.98rem`,fontWeight:800,color:`#1E293B`,lineHeight:1.35,marginBottom:`4px`}}>{promoToEnd.title}</div>
-              {
-                promoToEnd.description && (
-                <div style={{fontSize:`0.8rem`,color:`#64748B`,lineHeight:1.4,marginBottom:`6px`}}>{promoToEnd.description}</div>
-                )
-              }
-              <div style={{fontSize:`0.74rem`,color:`#94A3B8`,display:`flex`,alignItems:`center`,gap:`8px`}}>
-                <span>
-                  🎯 
-                  {promoToEnd.isUnlimited?`Cupos ilimitados`:`${promoToEnd.remainingStock??promoToEnd.totalStock} cupos`}
-                </span>
+                  {
+                    promoToEnd.discountPercent && (
+                      <span
+                        style={{ fontSize: `0.68rem`, fontWeight: 800, color: `#B45309`, background: `#FEF3C7`, padding: `2px 8px`, borderRadius: `6px` }}
+                      >
+                        -{promoToEnd.discountPercent}%
+                      </span>
+                    )
+                  }
+                </div>
+                <div style={{ fontSize: `0.98rem`, fontWeight: 800, color: `#1E293B`, lineHeight: 1.35, marginBottom: `4px` }}>{promoToEnd.title}</div>
                 {
-                  promoToEnd.validityDate && (
-                  <span>📅 Vence: {promoToEnd.validityDate}</span>
+                  promoToEnd.description && (
+                    <div style={{ fontSize: `0.8rem`, color: `#64748B`, lineHeight: 1.4, marginBottom: `6px` }}>{promoToEnd.description}</div>
                   )
                 }
+                <div style={{ fontSize: `0.74rem`, color: `#94A3B8`, display: `flex`, alignItems: `center`, gap: `8px` }}>
+                  <span>
+                    🎯
+                    {promoToEnd.isUnlimited ? `Cupos ilimitados` : `${promoToEnd.remainingStock ?? promoToEnd.totalStock} cupos`}
+                  </span>
+                  {
+                    promoToEnd.validityDate && (
+                      <span>📅 Vence: {promoToEnd.validityDate}</span>
+                    )
+                  }
+                </div>
               </div>
-            </div>
-            <div
-              style={{background:`#FEF2F2`,border:`1px solid #FECDD3`,borderRadius:`12px`,padding:`12px 14px`,display:`flex`,alignItems:`flex-start`,gap:`10px`,marginBottom:`20px`}}
-            >
-              <AlertCircle size={18} color="#DC2626" style={{flexShrink:0,marginTop:`2px`}} />
-              <div style={{fontSize:`0.82rem`,color:`#991B1B`,lineHeight:1.45}}>
-                <strong>¿Confirmas finalizar esta promoción antes de tiempo?</strong>
-                <br />
-                Pasará de inmediato al 
-                <strong>historial de promociones finalizadas</strong>
-                 y 
-                <strong>dejará de mostrarse a los clientes</strong>
-                 en la web y en la app móvil.
+              <div
+                style={{ background: `#FEF2F2`, border: `1px solid #FECDD3`, borderRadius: `12px`, padding: `12px 14px`, display: `flex`, alignItems: `flex-start`, gap: `10px`, marginBottom: `20px` }}
+              >
+                <AlertCircle size={18} color="#DC2626" style={{ flexShrink: 0, marginTop: `2px` }} />
+                <div style={{ fontSize: `0.82rem`, color: `#991B1B`, lineHeight: 1.45 }}>
+                  <strong>¿Confirmas finalizar esta promoción antes de tiempo?</strong>
+                  <br />
+                  Pasará de inmediato al
+                  <strong>historial de promociones finalizadas</strong>
+                  y
+                  <strong>dejará de mostrarse a los clientes</strong>
+                  en la web y en la app móvil.
+                </div>
               </div>
-            </div>
-            <div style={{display:`flex`,alignItems:`center`,justifyContent:`flex-end`,gap:`10px`}}>
-              <button
-                type="button"
-                onClick={()=>setPromoToEnd(null)}
-                disabled={isEndingPromo}
-                className="btn btn-secondary"
-                style={{padding:`10px 18px`,borderRadius:`10px`,fontWeight:700,fontSize:`0.88rem`,border:`1.5px solid #CBD5E1`,color:`#475569`,background:`#FFFFFF`,cursor:isEndingPromo?`not-allowed`:`pointer`}}
-              >
-                Mantener activa
-              </button>
-              <button
-                type="button"
-                onClick={or}
-                disabled={isEndingPromo}
-                className="btn"
-                style={{padding:`10px 20px`,borderRadius:`10px`,fontWeight:800,fontSize:`0.88rem`,background:`#DC2626`,color:`#FFFFFF`,border:`none`,display:`inline-flex`,alignItems:`center`,gap:`8px`,boxShadow:`0 4px 12px rgba(220, 38, 38, 0.3)`,cursor:isEndingPromo?`not-allowed`:`pointer`}}
-              >
-                {
-                  isEndingPromo ? (
-                  <>
-                  <Loader2 size={16} className="animate-spin" />
-                  <span>Finalizando...</span>
-                  </>
-                  ) : (
-                  <>
-                  <span>⏹ Sí, finalizar</span>
-                  </>
-                  )
-                }
-              </button>
+              <div style={{ display: `flex`, alignItems: `center`, justifyContent: `flex-end`, gap: `10px` }}>
+                <button
+                  type="button"
+                  onClick={() => setPromoToEnd(null)}
+                  disabled={isEndingPromo}
+                  className="btn btn-secondary"
+                  style={{ padding: `10px 18px`, borderRadius: `10px`, fontWeight: 700, fontSize: `0.88rem`, border: `1.5px solid #CBD5E1`, color: `#475569`, background: `#FFFFFF`, cursor: isEndingPromo ? `not-allowed` : `pointer` }}
+                >
+                  Mantener activa
+                </button>
+                <button
+                  type="button"
+                  onClick={or}
+                  disabled={isEndingPromo}
+                  className="btn"
+                  style={{ padding: `10px 20px`, borderRadius: `10px`, fontWeight: 800, fontSize: `0.88rem`, background: `#DC2626`, color: `#FFFFFF`, border: `none`, display: `inline-flex`, alignItems: `center`, gap: `8px`, boxShadow: `0 4px 12px rgba(220, 38, 38, 0.3)`, cursor: isEndingPromo ? `not-allowed` : `pointer` }}
+                >
+                  {
+                    isEndingPromo ? (
+                      <>
+                        <Loader2 size={16} className="animate-spin" />
+                        <span>Finalizando...</span>
+                      </>
+                    ) : (
+                      <>
+                        <span>⏹ Sí, finalizar</span>
+                      </>
+                    )
+                  }
+                </button>
+              </div>
             </div>
           </div>
-        </div>
         )
       }
       {
         promoToResend && (
           <div
-          className="modal-overlay"
-          onClick={() => { if (!isSendingPromo) setPromoToResend(null); }}
-          style={{position:`fixed`,inset:0,backgroundColor:`rgba(15, 23, 42, 0.65)`,backdropFilter:`blur(4px)`,display:`flex`,alignItems:`center`,justifyContent:`center`,zIndex:1e4,padding:`16px`}}
-        >
-          <div
-            className="modal-dialog"
-            onClick={e=>e.stopPropagation()}
-            style={{padding:`24px`,borderRadius:`20px`,maxWidth:`480px`,width:`100%`,background:`#FFFFFF`,boxShadow:`0 25px 50px -12px rgba(0, 0, 0, 0.25)`,position:`relative`,border:`1px solid #F1F5F9`}}
+            className="modal-overlay"
+            onClick={() => { if (!isSendingPromo) setPromoToResend(null); }}
+            style={{ position: `fixed`, inset: 0, backgroundColor: `rgba(15, 23, 42, 0.65)`, backdropFilter: `blur(4px)`, display: `flex`, alignItems: `center`, justifyContent: `center`, zIndex: 1e4, padding: `16px` }}
           >
-            <div style={{display:`flex`,justifyContent:`space-between`,alignItems:`flex-start`,marginBottom:`14px`}}>
-              <div style={{display:`flex`,alignItems:`center`,gap:`10px`}}>
-                <div
-                  style={{width:`42px`,height:`42px`,borderRadius:`12px`,background:`var(--c-secondary-soft, #F7EFE8)`,display:`flex`,alignItems:`center`,justifyContent:`center`,flexShrink:0}}
+            <div
+              className="modal-dialog"
+              onClick={e => e.stopPropagation()}
+              style={{ padding: `24px`, borderRadius: `20px`, maxWidth: `480px`, width: `100%`, background: `#FFFFFF`, boxShadow: `0 25px 50px -12px rgba(0, 0, 0, 0.25)`, position: `relative`, border: `1px solid #F1F5F9` }}
+            >
+              <div style={{ display: `flex`, justifyContent: `space-between`, alignItems: `flex-start`, marginBottom: `14px` }}>
+                <div style={{ display: `flex`, alignItems: `center`, gap: `10px` }}>
+                  <div
+                    style={{ width: `42px`, height: `42px`, borderRadius: `12px`, background: `var(--c-secondary-soft, #F7EFE8)`, display: `flex`, alignItems: `center`, justifyContent: `center`, flexShrink: 0 }}
+                  >
+                    <BellRing size={22} color="var(--c-primary, #70092B)" />
+                  </div>
+                  <div>
+                    <h3 style={{ fontSize: `1.15rem`, fontWeight: 800, color: `#1E293B`, margin: 0, lineHeight: 1.25 }}>Reenviar Notificación Push</h3>
+                    <span style={{ fontSize: `0.75rem`, color: `#64748B`, fontWeight: 600 }}>Difusión a clientes fidelizados</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => { if (!isSendingPromo) setPromoToResend(null); }}
+                  disabled={isSendingPromo}
+                  style={{ background: `#F1F5F9`, border: `none`, color: `#64748B`, cursor: isSendingPromo ? `not-allowed` : `pointer`, width: `32px`, height: `32px`, borderRadius: `50%`, display: `flex`, alignItems: `center`, justifyContent: `center` }}
+                  title="Cerrar"
                 >
-                  <BellRing size={22} color="var(--c-primary, #70092B)" />
-                </div>
-                <div>
-                  <h3 style={{fontSize:`1.15rem`,fontWeight:800,color:`#1E293B`,margin:0,lineHeight:1.25}}>Reenviar Notificación Push</h3>
-                  <span style={{fontSize:`0.75rem`,color:`#64748B`,fontWeight:600}}>Difusión a clientes fidelizados</span>
-                </div>
+                  <X size={16} />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => { if (!isSendingPromo) setPromoToResend(null); }}
-                disabled={isSendingPromo}
-                style={{background:`#F1F5F9`,border:`none`,color:`#64748B`,cursor:isSendingPromo?`not-allowed`:`pointer`,width:`32px`,height:`32px`,borderRadius:`50%`,display:`flex`,alignItems:`center`,justifyContent:`center`}}
-                title="Cerrar"
+              <div
+                style={{ background: `#F8FAFC`, border: `1.5px solid #EDE2D5`, borderRadius: `14px`, padding: `14px 16px`, marginBottom: `16px` }}
               >
-                <X size={16} />
-              </button>
-            </div>
-            <div
-              style={{background:`#FAF8F5`,border:`1.5px solid #EDE2D5`,borderRadius:`14px`,padding:`14px 16px`,marginBottom:`16px`}}
-            >
-              <div style={{fontSize:`0.98rem`,fontWeight:800,color:`#1E293B`,lineHeight:1.35,marginBottom:`4px`}}>{promoToResend.title}</div>
-              {
-                promoToResend.description && (
-                <div style={{fontSize:`0.8rem`,color:`#64748B`,lineHeight:1.4}}>{promoToResend.description}</div>
-                )
-              }
-            </div>
-            <div
-              style={{background:`#F8FAFC`,border:`1px solid #E2E8F0`,borderRadius:`12px`,padding:`12px 14px`,display:`flex`,alignItems:`flex-start`,gap:`10px`,marginBottom:`20px`}}
-            >
-              <Megaphone size={18} color="var(--c-primary, #70092B)" style={{flexShrink:0,marginTop:`2px`}} />
-              <div style={{fontSize:`0.82rem`,color:`#334155`,lineHeight:1.45}}>
-                Esta acción reenviará la alerta push a los dispositivos móviles y navegadores de tus clientes.
-                <div style={{marginTop:`4px`,fontWeight:700,color:`#0F172A`}}>Consumirá 1 envío de tu cupo mensual ({Kn+1}/{Hn>0?Hn:`∞`}).</div>
-              </div>
-            </div>
-            <div style={{display:`flex`,alignItems:`center`,justifyContent:`flex-end`,gap:`10px`}}>
-              <button
-                type="button"
-                onClick={()=>setPromoToResend(null)}
-                disabled={isSendingPromo}
-                className="btn btn-secondary"
-                style={{padding:`10px 18px`,borderRadius:`10px`,fontWeight:700,fontSize:`0.88rem`,border:`1.5px solid #CBD5E1`,color:`#475569`,background:`#FFFFFF`,cursor:isSendingPromo?`not-allowed`:`pointer`}}
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                onClick={Xn}
-                disabled={isSendingPromo}
-                className="btn"
-                style={{padding:`10px 20px`,borderRadius:`10px`,fontWeight:800,fontSize:`0.88rem`,background:`var(--c-primary, #70092B)`,color:`#FFFFFF`,border:`none`,display:`inline-flex`,alignItems:`center`,gap:`8px`,boxShadow:`0 4px 12px rgba(156, 56, 42, 0.3)`,cursor:isSendingPromo?`not-allowed`:`pointer`}}
-              >
+                <div style={{ fontSize: `0.98rem`, fontWeight: 800, color: `#1E293B`, lineHeight: 1.35, marginBottom: `4px` }}>{promoToResend.title}</div>
                 {
-                  isSendingPromo ? (
-                  <>
-                  <Loader2 size={16} className="animate-spin" />
-                  <span>Reenviando...</span>
-                  </>
-                  ) : (
-                  <>
-                  <BellRing size={16} />
-                  <span>Reenviar Push</span>
-                  </>
+                  promoToResend.description && (
+                    <div style={{ fontSize: `0.8rem`, color: `#64748B`, lineHeight: 1.4 }}>{promoToResend.description}</div>
                   )
                 }
-              </button>
+              </div>
+              <div
+                style={{ background: `#F8FAFC`, border: `1px solid #E2E8F0`, borderRadius: `12px`, padding: `12px 14px`, display: `flex`, alignItems: `flex-start`, gap: `10px`, marginBottom: `20px` }}
+              >
+                <Megaphone size={18} color="var(--c-primary, #70092B)" style={{ flexShrink: 0, marginTop: `2px` }} />
+                <div style={{ fontSize: `0.82rem`, color: `#334155`, lineHeight: 1.45 }}>
+                  Esta acción reenviará la alerta push a los dispositivos móviles y navegadores de tus clientes.
+                  <div style={{ marginTop: `4px`, fontWeight: 700, color: `#0F172A` }}>Consumirá 1 envío de tu cupo mensual ({Kn + 1}/{Hn > 0 ? Hn : `∞`}).</div>
+                </div>
+              </div>
+              <div style={{ display: `flex`, alignItems: `center`, justifyContent: `flex-end`, gap: `10px` }}>
+                <button
+                  type="button"
+                  onClick={() => setPromoToResend(null)}
+                  disabled={isSendingPromo}
+                  className="btn btn-secondary"
+                  style={{ padding: `10px 18px`, borderRadius: `10px`, fontWeight: 700, fontSize: `0.88rem`, border: `1.5px solid #CBD5E1`, color: `#475569`, background: `#FFFFFF`, cursor: isSendingPromo ? `not-allowed` : `pointer` }}
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={Xn}
+                  disabled={isSendingPromo}
+                  className="btn"
+                  style={{ padding: `10px 20px`, borderRadius: `10px`, fontWeight: 800, fontSize: `0.88rem`, background: `var(--c-primary, #70092B)`, color: `#FFFFFF`, border: `none`, display: `inline-flex`, alignItems: `center`, gap: `8px`, boxShadow: `0 4px 12px rgba(156, 56, 42, 0.3)`, cursor: isSendingPromo ? `not-allowed` : `pointer` }}
+                >
+                  {
+                    isSendingPromo ? (
+                      <>
+                        <Loader2 size={16} className="animate-spin" />
+                        <span>Reenviando...</span>
+                      </>
+                    ) : (
+                      <>
+                        <BellRing size={16} />
+                        <span>Reenviar Push</span>
+                      </>
+                    )
+                  }
+                </button>
+              </div>
             </div>
           </div>
-        </div>
         )
       }
       <style>
@@ -11123,22 +10905,23 @@ export default function POSView({
           display: flex;
           min-height: 100vh;
           min-height: 100dvh;
-          background: #FAF8F5;
+          background: #F9EEF2;
           font-family: var(--font-body);
           position: relative;
           color: var(--text-main);
           width: 100%;
           max-width: 100vw;
-          overflow-x: hidden;
+          overflow-x: clip;
           box-sizing: border-box;
-          align-items: stretch;
+          align-items: flex-start;
         }
 
         .pos-sidebar {
-          width: 245px;
-          min-width: 245px;
-          background: #FFFFFF;
-          border-right: 1px solid var(--border-subtle);
+          width: 262px;
+          min-width: 262px;
+          background: linear-gradient(180deg, #430519 0%, #70092B 100%);
+          color: #FFFFFF;
+          border-right: 1px solid rgba(255, 255, 255, 0.08);
           display: flex;
           flex-direction: column;
           height: 100vh;
@@ -11149,56 +10932,57 @@ export default function POSView({
           max-height: 100dvh;
           position: sticky;
           top: 0;
-          bottom: 0;
-          align-self: stretch;
+          align-self: flex-start;
           z-index: 40;
-          box-shadow: 2px 0 16px rgba(0, 0, 0, 0.02);
+          box-shadow: 4px 0 24px rgba(67, 5, 25, 0.22);
           box-sizing: border-box;
           overflow: hidden;
         }
 
         .pos-sidebar-close-btn {
           display: none;
-          background: #FAF8F5;
-          border: 1px solid var(--border-subtle);
-          border-radius: 8px;
+          background: rgba(255, 255, 255, 0.14);
+          border: 1px solid rgba(255, 255, 255, 0.22);
+          border-radius: 10px;
           padding: 5px;
           cursor: pointer;
-          color: var(--text-main);
+          color: #FFFFFF;
           align-items: center;
           justify-content: center;
           transition: all 0.15s ease;
         }
 
         .pos-sidebar-close-btn:hover {
-          background: #F1ECE6;
-          color: var(--c-primary);
+          background: rgba(255, 255, 255, 0.25);
+          color: #F5B700;
         }
 
         .pos-sidebar-header {
-          padding: 12px 14px 10px;
-          border-bottom: 1px solid var(--border-subtle);
+          padding: 14px 16px 12px;
+          border-bottom: 1px solid rgba(255, 255, 255, 0.12);
           flex-shrink: 0;
+          color: #FFFFFF;
         }
 
         .pos-sidebar-store-card {
-          padding: 8px 10px;
-          margin: 8px 10px 4px;
-          background: #FAF8F5;
-          border-radius: var(--radius-sm);
-          border: 1px solid var(--border-subtle);
+          padding: 10px 12px;
+          margin: 10px 12px 6px;
+          background: rgba(255, 255, 255, 0.10);
+          border-radius: 14px;
+          border: 1px solid rgba(255, 255, 255, 0.16);
           flex-shrink: 0;
+          color: #FFFFFF;
         }
 
         .pos-store-select {
           width: 100%;
-          padding: 6px 8px;
+          padding: 7px 10px;
           font-size: 0.78rem;
           font-weight: 700;
-          color: var(--text-main);
-          background: #FFFFFF;
-          border: 1px solid var(--border-subtle);
-          border-radius: var(--radius-sm);
+          color: #FFFFFF;
+          background: rgba(0, 0, 0, 0.25);
+          border: 1px solid rgba(255, 255, 255, 0.2);
+          border-radius: 10px;
           outline: none;
           cursor: pointer;
         }
@@ -11206,8 +10990,8 @@ export default function POSView({
         .pos-sidebar-nav {
           display: flex;
           flex-direction: column;
-          gap: 2px;
-          padding: 6px 8px;
+          gap: 8px;
+          padding: 14px 12px;
           flex: 1 1 auto;
           min-height: 0;
           overflow-y: auto;
@@ -11229,54 +11013,37 @@ export default function POSView({
           align-items: center;
           justify-content: space-between;
           width: 100%;
-          padding: 6px 8px;
-          border-radius: 8px;
+          padding: 12px 16px;
+          border-radius: 14px;
           border: none;
           background: transparent;
-          color: var(--text-muted);
-          font-size: 0.76rem;
-          font-weight: 400;
+          color: rgba(255, 255, 255, 0.84);
+          font-size: 0.84rem;
+          font-weight: 600;
           cursor: pointer;
-          transition: all 0.15s ease;
+          transition: all 0.18s ease;
           text-align: left;
         }
 
         .pos-nav-btn:hover {
-          background: #FAF8F5;
-          color: var(--text-main);
-          transform: translateX(2px);
+          background: rgba(255, 255, 255, 0.10);
+          color: #FFFFFF;
+          transform: translateX(3px);
         }
 
         .pos-nav-btn.is-active {
-          background: var(--c-secondary-soft);
-          color: var(--c-primary);
-          font-weight: 500;
-          box-shadow: 0 1px 6px rgba(156, 56, 42, 0.08);
-        }
-
-        .pos-nav-icon {
-          width: 26px;
-          height: 26px;
-          border-radius: 6px;
-          background: #F1ECE6;
-          color: var(--c-primary);
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          flex-shrink: 0;
-          transition: all 0.15s ease;
-        }
-
-        .pos-nav-icon.is-active {
-          background: var(--c-primary);
-          color: #FFFFFF;
+          background: #F5B700;
+          color: #3B0416;
+          font-weight: 800;
+          box-shadow: 0 4px 14px rgba(245, 183, 0, 0.34);
+          transform: translateX(3px);
         }
 
         .pos-nav-title {
-          font-size: 0.75rem;
-          font-weight: 500;
-          color: var(--text-main);
-          line-height: 1.15;
+          font-size: 0.84rem;
+          font-weight: 600;
+          color: inherit;
+          line-height: 1.2;
           white-space: nowrap;
           overflow: hidden;
           text-overflow: ellipsis;
@@ -11284,18 +11051,8 @@ export default function POSView({
         }
 
         .pos-nav-btn.is-active .pos-nav-title {
-          color: var(--c-primary);
-          font-weight: 600;
-        }
-
-        .pos-nav-desc {
-          font-size: 0.60rem;
-          font-weight: 400;
-          color: #64748B;
-          line-height: 1.15;
-          white-space: nowrap;
-          overflow: hidden;
-          text-overflow: ellipsis;
+          color: #3B0416;
+          font-weight: 800;
         }
 
         .pos-nav-badge {
@@ -11309,21 +11066,21 @@ export default function POSView({
         }
 
         .pos-sidebar-footer {
-          padding: 6px 10px 8px;
-          border-top: 1px solid var(--border-subtle);
+          padding: 8px 10px 10px;
+          border-top: 1px solid rgba(255, 255, 255, 0.12);
           display: flex;
           flex-direction: column;
-          gap: 4px;
-          background: #FFFFFF;
+          gap: 5px;
+          background: rgba(0, 0, 0, 0.16);
           flex-shrink: 0;
           margin-top: auto;
         }
 
         .pos-bcv-card,
         .pos-rate-box {
-          background: #FAF8F5;
-          border: 1px solid var(--border-subtle);
-          border-radius: var(--radius-sm);
+          background: rgba(255, 255, 255, 0.10);
+          border: 1px solid rgba(255, 255, 255, 0.14);
+          border-radius: 10px;
           padding: 5px 8px;
         }
 
@@ -11346,9 +11103,9 @@ export default function POSView({
         }
 
         .pos-cashier-card {
-          background: #FAF8F5;
-          border: 1px solid var(--border-subtle);
-          border-radius: var(--radius-sm);
+          background: rgba(255, 255, 255, 0.10);
+          border: 1px solid rgba(255, 255, 255, 0.14);
+          border-radius: 10px;
           padding: 5px 8px;
           display: flex;
           align-items: center;
@@ -11413,7 +11170,7 @@ export default function POSView({
           min-width: 0;
           width: 100%;
           max-width: 100%;
-          background: #FAF8F5;
+          background: #F8FAFC;
           min-height: 100vh;
           overflow-x: hidden;
           box-sizing: border-box;
@@ -11422,8 +11179,10 @@ export default function POSView({
         .pos-topbar {
           min-height: 64px;
           height: auto;
-          background: #FFFFFF;
-          border-bottom: 1px solid var(--border-subtle);
+          background: rgba(249, 238, 242, 0.94);
+          backdrop-filter: blur(18px);
+          -webkit-backdrop-filter: blur(18px);
+          border-bottom: 1px solid rgba(235, 216, 223, 0.95);
           display: flex;
           align-items: center;
           justify-content: space-between;
@@ -11431,7 +11190,7 @@ export default function POSView({
           position: sticky;
           top: 0;
           z-index: 30;
-          box-shadow: 0 1px 6px rgba(0, 0, 0, 0.02);
+          box-shadow: 0 2px 10px rgba(112, 9, 43, 0.04);
           width: 100%;
           box-sizing: border-box;
           gap: 12px;
@@ -11459,7 +11218,7 @@ export default function POSView({
 
         .pos-mobile-menu-trigger {
           display: none;
-          background: #FAF8F5;
+          background: #F8FAFC;
           border: 1px solid var(--border-subtle);
           border-radius: 9px;
           padding: 7px;
@@ -11503,6 +11262,23 @@ export default function POSView({
           }
         }
 
+        @media (min-width: 921px) {
+          .pos-sidebar {
+            position: fixed !important;
+            top: 0 !important;
+            left: 0 !important;
+            bottom: 0 !important;
+            height: 100vh !important;
+            height: 100dvh !important;
+            width: 262px !important;
+            z-index: 40;
+          }
+          .pos-main-workspace {
+            margin-left: 262px;
+            width: calc(100% - 262px);
+          }
+        }
+
         @media (max-width: 920px) {
           .pos-sidebar {
             position: fixed !important;
@@ -11524,7 +11300,7 @@ export default function POSView({
             display: flex !important;
             flex-direction: column !important;
             overflow: hidden !important;
-            background: #FFFFFF !important;
+            background: linear-gradient(180deg, #430519 0%, #70092B 100%) !important;
             transition: left 0.28s cubic-bezier(0.16, 1, 0.3, 1);
             z-index: 1000;
             box-shadow: 8px 0 32px rgba(0,0,0,0.20);
@@ -11542,7 +11318,7 @@ export default function POSView({
           .pos-sidebar-footer {
             margin-top: auto !important;
             flex-shrink: 0 !important;
-            background: #FFFFFF !important;
+            background: linear-gradient(180deg, #430519 0%, #70092B 100%) !important;
           }
           .pos-sidebar-backdrop {
             position: fixed;
@@ -11609,7 +11385,7 @@ export default function POSView({
           table-layout: auto;
         }
         .promo-custom-table tr:hover td {
-          background: #FAF8F5 !important;
+          background: #F8FAFC !important;
         }
         @media (max-width: 768px) {
           .promo-custom-table thead {
@@ -11643,7 +11419,7 @@ export default function POSView({
       </style>
       {
         showPrintStandModal && (
-          <StoreQrPrintStand store={safeStore} config={config} isModal onClose={()=>setShowPrintStandModal(false)} />
+          <StoreQrPrintStand store={safeStore} config={config} isModal onClose={() => setShowPrintStandModal(false)} />
         )
       }
     </div>

@@ -10,7 +10,8 @@ import {
   runTransaction
 } from "firebase/firestore";
 import { ref, get, query, orderByChild, equalTo, remove as dbRemove } from "firebase/database";
-import { db, rtdb } from "./config";
+import { httpsCallable } from "firebase/functions";
+import { db, rtdb, functions } from "./config";
 
 // Nombres de colecciones en Firestore
 export const COLLECTIONS = {
@@ -23,7 +24,8 @@ export const COLLECTIONS = {
   REDEMPTIONS: "redemptions",
   ADMINS: "admins",
   DELETED_USERS: "deletedUsers",
-  PRODUCTS: "products"
+  PRODUCTS: "products",
+  EXPENSES: "adminExpenses"
 };
 
 /**
@@ -112,6 +114,8 @@ export const savePurchase = (purchase) => saveDocument(COLLECTIONS.PURCHASES, pu
 export const saveMovement = (movement) => saveDocument(COLLECTIONS.MOVEMENTS, movement.id, movement);
 export const saveRedemption = (redemption) => saveDocument(COLLECTIONS.REDEMPTIONS, redemption.id, redemption);
 export const saveProduct = (product) => saveDocument(COLLECTIONS.PRODUCTS, product.id, product);
+export const saveExpense = (expense) => saveDocument(COLLECTIONS.EXPENSES, expense.id, expense);
+export const removeExpense = (expenseId) => removeDocument(COLLECTIONS.EXPENSES, expenseId);
 export const saveConfig = (configData) => saveDocument(COLLECTIONS.CONFIG, "global", configData);
 
 /**
@@ -941,5 +945,33 @@ export async function syncRtdbToFirestore() {
   } catch (err) {
     console.error('[Firebase] Error en syncRtdbToFirestore:', err);
     return { success: false, error: err.message };
+  }
+}
+
+/**
+ * Llama a la Cloud Function segura para acreditar sellos en servidor
+ */
+export async function callFidelyApproveStamp(payload) {
+  try {
+    const fn = httpsCallable(functions, 'fidelyApproveStamp');
+    const res = await fn(payload);
+    return res.data;
+  } catch (err) {
+    console.warn('[CloudFunction] fidelyApproveStamp:', err?.message || err);
+    return { success: false, error: err?.message || String(err) };
+  }
+}
+
+/**
+ * Llama a la Cloud Function segura para completar un canje y registrar comisión en servidor
+ */
+export async function callFidelyCompleteRedemption(payload) {
+  try {
+    const fn = httpsCallable(functions, 'fidelyCompleteRedemption');
+    const res = await fn(payload);
+    return res.data;
+  } catch (err) {
+    console.warn('[CloudFunction] fidelyCompleteRedemption:', err?.message || err);
+    return { success: false, error: err?.message || String(err) };
   }
 }

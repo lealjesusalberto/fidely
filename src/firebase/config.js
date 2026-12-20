@@ -4,6 +4,7 @@ import { getAnalytics, isSupported } from "firebase/analytics";
 import { getFirestore } from "firebase/firestore";
 import { getAuth } from "firebase/auth";
 import { getDatabase } from "firebase/database";
+import { getFunctions } from "firebase/functions";
 
 // Your web app's Firebase configuration
 export const firebaseConfig = {
@@ -28,6 +29,9 @@ export const auth = getAuth(app);
 
 // Initialize Realtime Database
 export const rtdb = getDatabase(app);
+
+// Initialize Cloud Functions (us-central1)
+export const functions = getFunctions(app, "us-central1");
 
 // Initialize Analytics safely
 export let analytics = null;
