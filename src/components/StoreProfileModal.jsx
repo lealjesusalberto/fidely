@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { MAX_STAMPS_PER_CARD, WELCOME_GIFT_STAMPS } from '../utils/subscriptionUtils';
 import {
   X,
   Upload,
@@ -128,6 +129,10 @@ export default function StoreProfileModal({
   const [minPurchaseForStamp, setMinPurchaseForStamp] = useState(
     store.minPurchaseForStamp ?? store.minPurchaseUsd ?? config?.minPurchaseUsd ?? 5.0
   );
+  const hasExplicitMinPurchase =
+    (store?.minPurchaseForStamp !== undefined && store?.minPurchaseForStamp !== null && store?.minPurchaseForStamp !== '') ||
+    (store?.minPurchaseUsd !== undefined && store?.minPurchaseUsd !== null && store?.minPurchaseUsd !== '');
+  const isMinPurchaseLocked = Boolean(store?.minPurchaseLocked || hasExplicitMinPurchase);
   const [selectedTemplateId, setSelectedTemplateId] = useState(
     store.cardTemplateId || store.design?.cardTemplateId || null
   );
@@ -481,8 +486,16 @@ export default function StoreProfileModal({
     const hasAnyValidCoords = cleanLocations.some(l => l.latitude !== null && l.longitude !== null);
     const isGeofenceActive = Boolean(geofenceEnabled && hasAnyValidCoords);
 
-    const calculatedMaxTarget = Math.max(...cleanStampRewards.map(r => Number(r.stamps) || 6), 6);
+    const calculatedMaxTarget = Math.min(
+      MAX_STAMPS_PER_CARD,
+      Math.max(...cleanStampRewards.map(r => Math.min(MAX_STAMPS_PER_CARD, Number(r.stamps) || 6)), 6)
+    );
     const calculatedPrimaryReward = cleanStampRewards[cleanStampRewards.length - 1]?.title || rewardTitle.trim() || 'Premio de Fidelidad';
+
+    const effectiveMinPurchase = isMinPurchaseLocked
+      ? (parseFloat(store?.minPurchaseForStamp ?? store?.minPurchaseUsd ?? minPurchaseForStamp) || 0)
+      : (parseFloat(minPurchaseForStamp) || 0);
+    const effectiveMinUpdatedAt = store?.minPurchaseUpdatedAt || new Date().toISOString();
 
     const updatedStore = {
       ...store,
@@ -499,9 +512,11 @@ export default function StoreProfileModal({
       stampsTarget: calculatedMaxTarget,
       targetStamps: calculatedMaxTarget,
       rewardTitle: calculatedPrimaryReward,
-      stampCondition: stampCondition.trim() || `1 sello por cada compra a partir de US${parseFloat(minPurchaseForStamp || 0).toFixed(2)}`,
-      minPurchaseForStamp: parseFloat(minPurchaseForStamp) || 0,
-      minPurchaseUsd: parseFloat(minPurchaseForStamp) || 0,
+      stampCondition: stampCondition.trim() || `1 sello por cada compra a partir de US${effectiveMinPurchase.toFixed(2)}`,
+      minPurchaseForStamp: effectiveMinPurchase,
+      minPurchaseUsd: effectiveMinPurchase,
+      minPurchaseLocked: true,
+      minPurchaseUpdatedAt: effectiveMinUpdatedAt,
       cardColor: cardColor,
       cardGradient: cardGradient,
       stampIcon: stampIcon,
@@ -515,9 +530,9 @@ export default function StoreProfileModal({
         stampRewards: cleanStampRewards,
         stampsTarget: calculatedMaxTarget,
         rewardTitle: calculatedPrimaryReward,
-        stampCondition: stampCondition.trim() || `1 sello por cada compra a partir de US${parseFloat(minPurchaseForStamp || 0).toFixed(2)}`,
-        minPurchaseForStamp: parseFloat(minPurchaseForStamp) || 0,
-        minPurchaseUsd: parseFloat(minPurchaseForStamp) || 0,
+        stampCondition: stampCondition.trim() || `1 sello por cada compra a partir de US${effectiveMinPurchase.toFixed(2)}`,
+        minPurchaseForStamp: effectiveMinPurchase,
+        minPurchaseUsd: effectiveMinPurchase,
         cardPattern,
         cardTemplateId: selectedTemplateId,
         cardBackgroundImage: cardBackgroundImage || null
@@ -596,6 +611,14 @@ export default function StoreProfileModal({
             email: cleanEmail,
             phone: phone.trim(),
             name: name.trim(),
+            cardColor: updatedStore.cardColor,
+            cardGradient: updatedStore.cardGradient,
+            stampIcon: updatedStore.stampIcon,
+            stampsTarget: updatedStore.stampsTarget,
+            rewardTitle: updatedStore.rewardTitle,
+            stampRewards: updatedStore.stampRewards,
+            minPurchaseForStamp: updatedStore.minPurchaseForStamp,
+            hasConfiguredCard: true,
             updatedAt: new Date().toISOString()
           });
         } catch (rtdbErr) {
@@ -826,7 +849,11 @@ export default function StoreProfileModal({
       if (onNotify) onNotify('Por favor escribe el nombre del premio.', 'warning');
       return;
     }
-    const reqStamps = Math.max(1, parseInt(newRewardStamps, 10) || 1);
+    const rawStamps = parseInt(newRewardStamps, 10) || 3;
+    if (rawStamps > MAX_STAMPS_PER_CARD && onNotify) {
+      onNotify(`El máximo permitido es de ${MAX_STAMPS_PER_CARD} sellos por tarjeta. Se ajustó a ${MAX_STAMPS_PER_CARD}.`, 'warning');
+    }
+    const reqStamps = Math.max(3, Math.min(MAX_STAMPS_PER_CARD, rawStamps));
 
     let updated;
     if (editingRewardId) {
@@ -867,7 +894,7 @@ export default function StoreProfileModal({
     updated.sort((a, b) => Number(a.stamps) - Number(b.stamps));
     setStampRewards(updated);
 
-    const maxStamps = Math.max(...updated.map(r => Number(r.stamps)), 6);
+    const maxStamps = Math.min(MAX_STAMPS_PER_CARD, Math.max(...updated.map(r => Number(r.stamps)), 6));
     setStampsTarget(maxStamps);
     setRewardTitle(updated[updated.length - 1]?.title || newRewardTitle.trim());
 
@@ -884,7 +911,7 @@ export default function StoreProfileModal({
     });
     setStampRewards(updated);
     if (updated.length > 0) {
-      const maxStamps = Math.max(...updated.map(r => Number(r.stamps)), 6);
+      const maxStamps = Math.min(MAX_STAMPS_PER_CARD, Math.max(...updated.map(r => Number(r.stamps)), 6));
       setStampsTarget(maxStamps);
       setRewardTitle(updated[updated.length - 1]?.title || 'Premio de Fidelidad');
     } else {
@@ -1020,7 +1047,7 @@ export default function StoreProfileModal({
           alignItems: 'center',
           padding: '16px min(26px, 4vw)',
           borderBottom: '1px solid #EDE2D5',
-          background: '#FAF8F5'
+          background: '#F8FAFC'
         }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
             <div style={{
@@ -1121,62 +1148,39 @@ export default function StoreProfileModal({
         )}
 
         {/* Sub-Tabs de Navegación del Modal */}
-        <div style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
-          gap: '4px',
-          padding: '6px 10px',
-          background: '#F8F6F2',
-          borderBottom: '1px solid #EEDCD5'
-        }}>
-          {[
-            { id: 'PROFILE', label: '1. Datos & Logo', icon: Store },
-            { id: 'STAMPS', label: '2. Tarjeta', icon: Sparkles },
-            { id: 'LOCATION', label: '3. GPS & Avisos', icon: MapPin }
-          ].map(tab => {
-            const Icon = tab.icon;
-            const isActive = activeModalTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveModalTab(tab.id)}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '4px',
-                  padding: '6px 4px',
-                  borderRadius: '8px',
-                  border: isActive ? '1.5px solid var(--c-primary)' : '1px solid #EDE2D5',
-                  background: isActive ? 'var(--c-primary)' : '#FFFFFF',
-                  color: isActive ? '#FFFFFF' : 'var(--text-main)',
-                  fontSize: 'clamp(0.64rem, 2.7vw, 0.74rem)',
-                  fontWeight: 800,
-                  cursor: 'pointer',
-                  whiteSpace: 'nowrap',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  minWidth: 0,
-                  boxShadow: isActive ? '0 2px 8px rgba(156, 56, 42, 0.2)' : 'none',
-                  transition: 'all 0.15s ease'
-                }}
-              >
-                <Icon size={12} color={isActive ? '#FFFFFF' : 'var(--c-primary)'} style={{ flexShrink: 0 }} />
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{tab.label}</span>
-              </button>
-            );
-          })}
+        {/* Tabs Segmented Pill Bar (Avícola-Coste) */}
+        <div style={{ padding: '12px 18px 8px', background: '#F6F7F9', borderBottom: '1px solid #EAE0DA' }}>
+          <div className="tabs" style={{ marginBottom: 0 }}>
+            {[
+              { id: 'PROFILE', label: '1. Datos & Logo', icon: Store },
+              { id: 'STAMPS', label: '2. Tarjeta', icon: Sparkles },
+              { id: 'LOCATION', label: '3. GPS & Avisos', icon: MapPin }
+            ].map(tab => {
+              const Icon = tab.icon;
+              const isActive = activeModalTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveModalTab(tab.id)}
+                  className={`tab-btn ${isActive ? 'active' : ''}`}
+                >
+                  <Icon size={14} />
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         {/* Body Content */}
-        <form onSubmit={handleSave} style={{ padding: '14px min(18px, 3.5vw)', overflowY: 'auto', flex: 1, minWidth: 0 }}>
+        <form onSubmit={handleSave} style={{ padding: '18px min(20px, 4vw)', overflowY: 'auto', flex: 1, minWidth: 0, background: '#F6F7F9' }}>
           {/* TAB 1: DATOS BÁSICOS & LOGO */}
           {activeModalTab === 'PROFILE' && (
             <div>
               {/* Logo Upload Section */}
               <div style={{
-                background: '#FAF8F5',
+                background: '#F8FAFC',
                 border: '1.5px dashed #DE8B76',
                 borderRadius: '18px',
                 padding: '18px',
@@ -1195,7 +1199,7 @@ export default function StoreProfileModal({
                     borderRadius: '18px',
                     overflow: 'hidden',
                     background: logo ? '#FFFFFF' : 'linear-gradient(135deg, #DE8B76 0%, #9C382A 100%)',
-                    border: '2px solid #EEDCD5',
+                    border: '2px solid #E2E8F0',
                     boxShadow: '0 6px 18px rgba(0, 0, 0, 0.1)',
                     display: 'flex',
                     alignItems: 'center',
@@ -1289,7 +1293,7 @@ export default function StoreProfileModal({
                       minWidth: 0,
                       padding: '7px 10px',
                       borderRadius: '10px',
-                      border: '1px solid #EEDCD5',
+                      border: '1px solid #E2E8F0',
                       fontSize: '0.74rem',
                       outline: 'none',
                       background: '#FFFFFF'
@@ -1317,7 +1321,7 @@ export default function StoreProfileModal({
                     required
                     value={name}
                     onChange={(e) => setName(e.target.value)}
-                    style={{ width: '100%', padding: '9px 12px', borderRadius: '10px', border: '1px solid #EEDCD5', fontSize: '0.84rem' }}
+                    style={{ width: '100%', padding: '9px 12px', borderRadius: '10px', border: '1px solid #E2E8F0', fontSize: '0.84rem' }}
                   />
                 </div>
 
@@ -1328,7 +1332,7 @@ export default function StoreProfileModal({
                   <select
                     value={category}
                     onChange={(e) => setCategory(e.target.value)}
-                    style={{ width: '100%', padding: '9px 12px', borderRadius: '10px', border: '1px solid #EEDCD5', fontSize: '0.82rem', fontWeight: 700 }}
+                    style={{ width: '100%', padding: '9px 12px', borderRadius: '10px', border: '1px solid #E2E8F0', fontSize: '0.82rem', fontWeight: 700 }}
                   >
                     <option value="Barbería / Peluquería">💈 Barbería / Peluquería</option>
                     <option value="Panadería & Pastelería">🥖 Panadería & Pastelería</option>
@@ -1363,7 +1367,7 @@ export default function StoreProfileModal({
                     type="text"
                     value={city}
                     onChange={(e) => setCity(e.target.value)}
-                    style={{ width: '100%', padding: '9px 12px', borderRadius: '10px', border: '1px solid #EEDCD5', fontSize: '0.84rem' }}
+                    style={{ width: '100%', padding: '9px 12px', borderRadius: '10px', border: '1px solid #E2E8F0', fontSize: '0.84rem' }}
                   />
                 </div>
 
@@ -1376,7 +1380,7 @@ export default function StoreProfileModal({
                     value={address}
                     onChange={(e) => setAddress(e.target.value)}
                     placeholder="Ej. C.C. Tolón, Nivel PB, Local 12"
-                    style={{ width: '100%', padding: '9px 12px', borderRadius: '10px', border: '1px solid #EEDCD5', fontSize: '0.84rem' }}
+                    style={{ width: '100%', padding: '9px 12px', borderRadius: '10px', border: '1px solid #E2E8F0', fontSize: '0.84rem' }}
                   />
                 </div>
               </div>
@@ -1390,7 +1394,7 @@ export default function StoreProfileModal({
                     type="text"
                     value={manager}
                     onChange={(e) => setManager(e.target.value)}
-                    style={{ width: '100%', padding: '9px 12px', borderRadius: '10px', border: '1px solid #EEDCD5', fontSize: '0.84rem' }}
+                    style={{ width: '100%', padding: '9px 12px', borderRadius: '10px', border: '1px solid #E2E8F0', fontSize: '0.84rem' }}
                   />
                 </div>
 
@@ -1408,7 +1412,7 @@ export default function StoreProfileModal({
                       width: '100%',
                       padding: '9px 12px',
                       borderRadius: '10px',
-                      border: !phone.trim() ? '1.5px solid #EF4444' : '1px solid #EEDCD5',
+                      border: !phone.trim() ? '1.5px solid #EF4444' : '1px solid #E2E8F0',
                       fontSize: '0.84rem'
                     }}
                   />
@@ -1433,7 +1437,7 @@ export default function StoreProfileModal({
                       width: '100%',
                       padding: '9px 12px',
                       borderRadius: '10px',
-                      border: !email.trim() ? '1.5px solid #EF4444' : '1px solid #EEDCD5',
+                      border: !email.trim() ? '1.5px solid #EF4444' : '1px solid #E2E8F0',
                       fontSize: '0.84rem'
                     }}
                   />
@@ -1462,7 +1466,7 @@ export default function StoreProfileModal({
                     <Sparkles size={15} />
                     <span>Vista Previa en Vivo de la Cartilla</span>
                   </span>
-                  <span style={{ fontSize: '0.68rem', color: 'var(--text-muted)', background: '#FAF8F5', padding: '3px 9px', borderRadius: '999px', border: '1px solid #EEDCD5', fontWeight: 700 }}>
+                  <span style={{ fontSize: '0.68rem', color: 'var(--text-muted)', background: '#F8FAFC', padding: '3px 9px', borderRadius: '999px', border: '1px solid #E2E8F0', fontWeight: 700 }}>
                     Así la verán tus clientes
                   </span>
                 </div>
@@ -1652,47 +1656,26 @@ export default function StoreProfileModal({
                     <span style={{ opacity: 0.75, flexShrink: 0 }}>fidely CLUB</span>
                   </div>
                 </div>
-
-                {/* Helper Card */}
-                <div style={{
-                  background: '#FAF8F5',
-                  border: '1px solid #EEDCD5',
-                  borderRadius: '14px',
-                  padding: '12px 14px',
-                  fontSize: '0.74rem',
-                  color: 'var(--text-muted)',
-                  lineHeight: 1.45,
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '10px'
-                }}>
-                  <Award size={20} color="var(--c-primary)" style={{ flexShrink: 0 }} />
-                  <div>
-                    <strong style={{ color: 'var(--text-main)' }}>Diseño 100% reactivo:</strong> Cualquier cambio de color, plantilla, icono o meta que edites a la derecha se refleja al instante aquí.
-                  </div>
-                </div>
               </div>
 
               {/* COLUMNA DERECHA: HERRAMIENTAS Y CONTROLES DE PERSONALIZACIÓN */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', minWidth: 0 }}>
 
                 {/* 2. ESTILOS PREDISEÑADOS (1 CLIC) */}
-                <div style={{ background: '#FAF8F5', border: '1px solid #EEDCD5', borderRadius: '14px', padding: '12px' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                    <label style={{ fontSize: '0.74rem', fontWeight: 800, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '5px', margin: 0 }}>
-                      <Layers size={13} color="var(--c-primary)" />
-                      <span>Estilos Prediseñados (1 Clic)</span>
+                <div className="glass-panel" style={{ padding: '16px', background: '#FFFFFF' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                    <label style={{ fontSize: '0.82rem', fontWeight: 800, color: '#1C1917', display: 'flex', alignItems: 'center', gap: '6px', margin: 0 }}>
+                      <Layers size={15} color="#70092B" />
+                      <span>Estilos Prediseñados</span>
                     </label>
-                    <span style={{ fontSize: '0.64rem', color: 'var(--text-muted)' }}>
-                      Conserva tu logo y nombre
-                    </span>
+                    <span className="badge badge-gray">1 clic</span>
                   </div>
 
                   <div style={{
                     display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 120px), 1fr))',
+                    gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 125px), 1fr))',
                     gap: '8px',
-                    maxHeight: '220px',
+                    maxHeight: '190px',
                     overflowY: 'auto',
                     padding: '2px'
                   }}>
@@ -1704,31 +1687,31 @@ export default function StoreProfileModal({
                           type="button"
                           onClick={() => handleApplyTemplate(tmpl)}
                           style={{
-                            borderRadius: '10px',
-                            border: isSelected ? '2px solid var(--c-primary)' : '1px solid #E5E7EB',
+                            borderRadius: '14px',
+                            border: isSelected ? '2.5px solid #70092B' : '1px solid #EAE0DA',
                             background: `linear-gradient(135deg, ${tmpl.cardColor} 0%, ${tmpl.cardGradient} 100%)`,
                             color: '#FFFFFF',
-                            padding: '8px 7px',
+                            padding: '10px 9px',
                             textAlign: 'left',
                             cursor: 'pointer',
                             display: 'flex',
                             flexDirection: 'column',
                             justifyContent: 'space-between',
-                            minHeight: '66px',
+                            minHeight: '64px',
                             overflow: 'hidden'
                           }}
                         >
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', marginBottom: '2px' }}>
-                            <span style={{ fontSize: '0.54rem', background: 'rgba(255,255,255,0.25)', padding: '1px 4px', borderRadius: '4px', fontWeight: 800 }}>
+                            <span style={{ fontSize: '0.56rem', background: 'rgba(255,255,255,0.25)', padding: '2px 6px', borderRadius: '999px', fontWeight: 800 }}>
                               {tmpl.badge}
                             </span>
-                            {isSelected && <CheckCircle2 size={12} color="#FFFFFF" />}
+                            {isSelected && <CheckCircle2 size={13} color="#FFFFFF" />}
                           </div>
                           <div>
-                            <div style={{ fontSize: '0.70rem', fontWeight: 900, lineHeight: 1.2 }}>
+                            <div style={{ fontSize: '0.72rem', fontWeight: 800, lineHeight: 1.2 }}>
                               {tmpl.name}
                             </div>
-                            <div style={{ fontSize: '0.58rem', opacity: 0.85, marginTop: '1px' }}>
+                            <div style={{ fontSize: '0.60rem', opacity: 0.88, marginTop: '1px' }}>
                               {tmpl.stampsTarget} sellos
                             </div>
                           </div>
@@ -1739,14 +1722,14 @@ export default function StoreProfileModal({
                 </div>
 
                 {/* 3. PERSONALIZACIÓN DE COLORES, PATRÓN Y SELLO */}
-                <div style={{ background: '#FAF8F5', border: '1px solid #EEDCD5', borderRadius: '14px', padding: '12px' }}>
-                  <div style={{ fontSize: '0.74rem', fontWeight: 800, color: 'var(--text-main)', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '5px' }}>
-                    <Palette size={13} color="var(--c-primary)" />
-                    <span>Colores Corporativos & Icono de Sellado</span>
+                <div className="glass-panel" style={{ padding: '16px', background: '#FFFFFF' }}>
+                  <div style={{ fontSize: '0.82rem', fontWeight: 800, color: '#1C1917', marginBottom: '10px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <Palette size={15} color="#70092B" />
+                    <span>Colores & Icono de Sellado</span>
                   </div>
 
-                  {/* Paletas de Colores */}
-                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '8px' }}>
+                  {/* Paletas de Colores (Pills limpias) */}
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '10px' }}>
                     {CARD_PALETTES.map(p => {
                       const isSelected = cardColor === p.primary && cardGradient === p.gradient;
                       return (
@@ -1758,23 +1741,23 @@ export default function StoreProfileModal({
                             setCardGradient(p.gradient);
                           }}
                           style={{
-                            padding: '4px 8px',
-                            borderRadius: '8px',
-                            border: isSelected ? '1.5px solid var(--c-primary)' : '1px solid #EEDCD5',
-                            background: '#FFFFFF',
+                            padding: '5px 11px',
+                            borderRadius: '9999px',
+                            border: isSelected ? '1.5px solid #70092B' : '1px solid #E6D8DD',
+                            background: isSelected ? '#FDF2F4' : '#FFFFFF',
                             cursor: 'pointer',
                             display: 'flex',
                             alignItems: 'center',
-                            gap: '5px'
+                            gap: '6px'
                           }}
                         >
                           <div style={{
-                            width: '14px',
-                            height: '14px',
+                            width: '13px',
+                            height: '13px',
                             borderRadius: '50%',
                             background: `linear-gradient(135deg, ${p.primary} 0%, ${p.gradient} 100%)`
                           }} />
-                          <span style={{ fontSize: '0.68rem', fontWeight: isSelected ? 800 : 600, color: isSelected ? 'var(--c-primary)' : 'var(--text-main)' }}>
+                          <span style={{ fontSize: '0.72rem', fontWeight: isSelected ? 800 : 600, color: isSelected ? '#70092B' : '#1C1917' }}>
                             {p.name}
                           </span>
                         </button>
@@ -1783,7 +1766,7 @@ export default function StoreProfileModal({
                   </div>
 
                   {/* Colores HEX */}
-                  <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap', background: '#FFFFFF', padding: '6px 10px', borderRadius: '10px', border: '1px solid #EEDCD5', marginBottom: '10px' }}>
+                  <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap', background: '#FFFFFF', padding: '6px 10px', borderRadius: '10px', border: '1px solid #E2E8F0', marginBottom: '10px' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
                       <label style={{ fontSize: '0.68rem', fontWeight: 700, color: 'var(--text-muted)' }}>Color 1:</label>
                       <input
@@ -1821,20 +1804,20 @@ export default function StoreProfileModal({
                             type="button"
                             onClick={() => setStampIcon(opt.id)}
                             style={{
-                              padding: '6px 4px',
-                              borderRadius: '8px',
-                              border: isSelected ? '1.5px solid var(--c-primary)' : '1px solid #EEDCD5',
-                              background: isSelected ? 'rgba(222, 139, 118, 0.12)' : '#FFFFFF',
+                              padding: '8px 6px',
+                              borderRadius: '14px',
+                              border: isSelected ? '1.5px solid #70092B' : '1px solid #E6D8DD',
+                              background: isSelected ? '#FDF2F4' : '#FFFFFF',
                               cursor: 'pointer',
                               display: 'flex',
                               flexDirection: 'column',
                               alignItems: 'center',
-                              gap: '3px',
+                              gap: '4px',
                               justifyContent: 'center'
                             }}
                           >
-                            <IconComp size={15} color={isSelected ? 'var(--c-primary)' : '#78716C'} />
-                            <span style={{ fontSize: '0.64rem', fontWeight: isSelected ? 800 : 600, color: isSelected ? 'var(--c-primary)' : 'var(--text-main)', textAlign: 'center', lineHeight: 1.1 }}>
+                            <IconComp size={15} color={isSelected ? '#70092B' : '#78716C'} />
+                            <span style={{ fontSize: '0.66rem', fontWeight: isSelected ? 800 : 600, color: isSelected ? '#70092B' : '#1C1917', textAlign: 'center', lineHeight: 1.1 }}>
                               {opt.label}
                             </span>
                           </button>
@@ -1844,7 +1827,7 @@ export default function StoreProfileModal({
                   </div>
 
                   {/* Textura o Fondo Canva */}
-                  <div style={{ background: '#FFFFFF', border: '1px solid #EEDCD5', borderRadius: '10px', padding: '8px 10px' }}>
+                  <div style={{ background: '#FFFFFF', border: '1px solid #E2E8F0', borderRadius: '10px', padding: '8px 10px' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
                       <span style={{ fontSize: '0.70rem', fontWeight: 800, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '4px' }}>
                         <Image size={12} color="var(--c-primary)" /> Fondo de Canva (Opcional)
@@ -1867,7 +1850,7 @@ export default function StoreProfileModal({
                         gap: '4px',
                         padding: '5px 10px',
                         borderRadius: '8px',
-                        background: '#FAF8F5',
+                        background: '#F8FAFC',
                         border: '1px dashed #DE8B76',
                         fontSize: '0.68rem',
                         fontWeight: 700,
@@ -1883,7 +1866,7 @@ export default function StoreProfileModal({
                         value={cardBgUrlInput}
                         onChange={(e) => setCardBgUrlInput(e.target.value)}
                         placeholder="O URL de imagen (https://...)"
-                        style={{ flex: 1, minWidth: 0, padding: '5px 8px', borderRadius: '8px', border: '1px solid #EEDCD5', fontSize: '0.70rem', background: '#FAF8F5' }}
+                        style={{ flex: 1, minWidth: 0, padding: '5px 8px', borderRadius: '8px', border: '1px solid #E2E8F0', fontSize: '0.70rem', background: '#F8FAFC' }}
                       />
                       <button
                         type="button"
@@ -1899,15 +1882,15 @@ export default function StoreProfileModal({
                 </div>
 
                 {/* 4. PREMIOS ESCALONADOS DE LA CARTILLA */}
-                <div style={{ background: '#FAF8F5', border: '1.5px solid #EEDCD5', borderRadius: '14px', padding: '12px' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', flexWrap: 'wrap', gap: '6px' }}>
+                <div className="glass-panel" style={{ background: '#FFFFFF', padding: '16px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
                     <div>
-                      <label style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-main)', margin: 0 }}>
-                        <Gift size={14} color="var(--c-primary)" />
-                        <span>Premios por Sellos (Hitos Escalonados)</span>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.82rem', fontWeight: 800, color: '#1C1917', margin: 0 }}>
+                        <Gift size={15} color="#70092B" />
+                        <span>Premios por Sellos</span>
                       </label>
-                      <div style={{ fontSize: '0.66rem', color: 'var(--text-muted)' }}>
-                        Define qué gana tu cliente al acumular sellos en tu comercio. Puedes eliminar y editar cualquier hito.
+                      <div style={{ fontSize: '0.70rem', color: 'var(--text-muted)' }}>
+                        Define qué gana tu cliente al acumular sellos.
                       </div>
                     </div>
                     {!showAddRewardForm && (
@@ -1916,47 +1899,23 @@ export default function StoreProfileModal({
                           <button
                             type="button"
                             onClick={handleClearAllStampRewards}
-                            style={{
-                              background: '#FEE2E2',
-                              color: '#DC2626',
-                              border: '1px solid #FCA5A5',
-                              borderRadius: '8px',
-                              padding: '5px 8px',
-                              fontSize: '0.68rem',
-                              fontWeight: 800,
-                              cursor: 'pointer',
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: '4px'
-                            }}
+                            className="btn btn-danger btn-sm"
                             title="Eliminar todos los hitos y empezar de cero con tus propios premios"
                           >
-                            <Trash2 size={11} />
-                            <span>Limpiar todos</span>
+                            <Trash2 size={12} />
+                            <span>Limpiar</span>
                           </button>
                         )}
                         <button
                           type="button"
                           onClick={() => {
                             setEditingRewardId(null);
-                            setNewRewardStamps(stampRewards.length > 0 ? (Math.max(...stampRewards.map(r => Number(r.stamps))) + 2) : 6);
+                            setNewRewardStamps(stampRewards.length > 0 ? Math.min(MAX_STAMPS_PER_CARD, Math.max(...stampRewards.map(r => Number(r.stamps))) + 2) : 6);
                             setNewRewardTitle('');
                             setNewRewardIcon('🎁');
                             setShowAddRewardForm(true);
                           }}
-                          style={{
-                            background: 'var(--c-primary)',
-                            color: '#FFFFFF',
-                            border: 'none',
-                            borderRadius: '8px',
-                            padding: '5px 10px',
-                            fontSize: '0.70rem',
-                            fontWeight: 800,
-                            cursor: 'pointer',
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '4px'
-                          }}
+                          className="btn btn-primary btn-sm"
                         >
                           <Plus size={12} />
                           <span>+ Agregar Premio</span>
@@ -1974,16 +1933,19 @@ export default function StoreProfileModal({
                       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 100px), 1fr))', gap: '6px', marginBottom: '6px' }}>
                         <div>
                           <label style={{ display: 'block', fontSize: '0.64rem', fontWeight: 700, color: '#4B5563', marginBottom: '2px' }}>
-                            Sellos requeridos *
+                            Sellos requeridos (3 a {MAX_STAMPS_PER_CARD}) *
                           </label>
                           <input
                             type="number"
-                            min="1"
-                            max="50"
+                            min="3"
+                            max={MAX_STAMPS_PER_CARD}
                             value={newRewardStamps}
                             onChange={(e) => setNewRewardStamps(e.target.value)}
                             style={{ width: '100%', boxSizing: 'border-box', padding: '5px 7px', borderRadius: '6px', border: '1px solid #D1D5DB', fontSize: '0.78rem', fontWeight: 800 }}
                           />
+                          <span style={{ display: 'block', fontSize: '0.58rem', color: '#6B7280', marginTop: '2px' }}>
+                            Los {WELCOME_GIFT_STAMPS} primeros sellos siempre se regalan al cliente.
+                          </span>
                         </div>
                         <div>
                           <label style={{ display: 'block', fontSize: '0.64rem', fontWeight: 700, color: '#4B5563', marginBottom: '2px' }}>
@@ -2190,28 +2152,31 @@ export default function StoreProfileModal({
                 </div>
 
                 {/* MONTO MÍNIMO DE COMPRA PARA GENERAR SELLO (DEFINIDO POR LA TIENDA) */}
-                <div style={{ background: '#FAF8F5', border: '1.5px solid #EEDCD5', borderRadius: '14px', padding: '12px 14px' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                <div style={{ background: '#F8FAFC', border: '1.5px solid #E2E8F0', borderRadius: '14px', padding: '12px 14px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', gap: '8px', flexWrap: 'wrap' }}>
                     <label style={{ fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '6px', margin: 0 }}>
                       <DollarSign size={14} color="var(--c-primary)" />
                       <span>Compra Mínima para Generar Sello en este Local</span>
                     </label>
                     <span style={{ fontSize: '0.72rem', fontWeight: 800, color: 'var(--c-primary)', background: 'var(--c-secondary-soft)', padding: '2px 8px', borderRadius: '6px' }}>
-                      US${parseFloat(minPurchaseForStamp || 0).toFixed(2)}
+                      {isMinPurchaseLocked ? '🔒 ' : ''}US${parseFloat(minPurchaseForStamp || 0).toFixed(2)}
                     </span>
                   </div>
                   <p style={{ fontSize: '0.72rem', color: 'var(--text-muted)', margin: '0 0 8px 0', lineHeight: 1.35 }}>
                     Tú como tienda defines qué monto mínimo de factura acredita <strong>+1 sello</strong> a tus clientes. Las compras menores a este valor no generan sello.
                   </p>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                    <div style={{ position: 'relative', width: '130px' }}>
-                      <span style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', fontWeight: 800, color: 'var(--text-muted)', fontSize: '0.82rem' }}>US$</span>
+                    <div style={{ position: 'relative', width: '155px' }}>
+                      <span style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', fontWeight: 800, color: 'var(--text-muted)', fontSize: '0.84rem', pointerEvents: 'none', zIndex: 1 }}>US$</span>
                       <input
                         type="number"
                         step="0.5"
                         min="0"
+                        disabled={isMinPurchaseLocked}
+                        className="fidely-input-with-prefix"
                         value={minPurchaseForStamp}
                         onChange={(e) => {
+                          if (isMinPurchaseLocked) return;
                           const val = e.target.value;
                           setMinPurchaseForStamp(val);
                           if (val && parseFloat(val) > 0) {
@@ -2219,33 +2184,92 @@ export default function StoreProfileModal({
                           }
                         }}
                         placeholder="Ej. 10.00"
-                        style={{ width: '100%', boxSizing: 'border-box', padding: '8px 10px 8px 36px', borderRadius: '10px', border: '1px solid #EEDCD5', fontSize: '0.86rem', fontWeight: 800, background: '#FFFFFF' }}
+                        style={{
+                          width: '100%',
+                          boxSizing: 'border-box',
+                          fontWeight: 800,
+                          opacity: isMinPurchaseLocked ? 0.72 : 1,
+                          cursor: isMinPurchaseLocked ? 'not-allowed' : 'text',
+                          backgroundColor: isMinPurchaseLocked ? '#F1F5F9' : '#FFFFFF'
+                        }}
                       />
                     </div>
-                    <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                      {[1, 5, 10, 15, 20, 25].map(preset => (
-                        <button
-                          key={preset}
-                          type="button"
-                          onClick={() => {
-                            setMinPurchaseForStamp(preset);
-                            setStampCondition(`1 sello por cada compra a partir de US${preset}.00`);
-                          }}
+                    {!isMinPurchaseLocked && (
+                      <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                        {[1, 5, 10, 15, 20, 25].map(preset => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => {
+                              setMinPurchaseForStamp(preset);
+                              setStampCondition(`1 sello por cada compra a partir de US${preset}.00`);
+                            }}
+                            style={{
+                              padding: '5px 8px',
+                              borderRadius: '8px',
+                              fontSize: '0.72rem',
+                              fontWeight: 800,
+                              cursor: 'pointer',
+                              border: parseFloat(minPurchaseForStamp) === preset ? '1.5px solid var(--c-primary)' : '1px solid #E5E7EB',
+                              background: parseFloat(minPurchaseForStamp) === preset ? 'var(--c-secondary-soft)' : '#FFFFFF',
+                              color: parseFloat(minPurchaseForStamp) === preset ? 'var(--c-primary)' : 'var(--text-muted)'
+                            }}
+                          >
+                            ${preset}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Aviso de bloqueo tras primera configuración y regla de 1 vez cada 2 meses */}
+                  <div style={{
+                    marginTop: '10px',
+                    padding: '8px 10px',
+                    borderRadius: '10px',
+                    background: isMinPurchaseLocked ? '#FEF3C7' : '#FFFBEB',
+                    border: '1px solid #FDE68A',
+                    fontSize: '0.71rem',
+                    color: '#92400E',
+                    lineHeight: 1.4,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '6px'
+                  }}>
+                    <div>
+                      {isMinPurchaseLocked ? (
+                        <>
+                          <strong>🔒 Campo bloqueado:</strong> Una vez fijado la primera vez, no puede modificarse desde la tienda. Este monto <strong>solo se podrá actualizar 1 vez cada 2 meses</strong> solicitando el cambio al Panel Administrativo.
+                        </>
+                      ) : (
+                        <>
+                          <strong>⚠️ Atención:</strong> Una vez guardado por primera vez, no podrás ajustarlo desde aquí. Este monto <strong>solo se podrá actualizar 1 vez cada 2 meses</strong> solicitando el cambio al Panel Administrativo.
+                        </>
+                      )}
+                    </div>
+                    {isMinPurchaseLocked && (
+                      <div>
+                        <a
+                          href={`https://wa.me/${String(config?.supportWhatsapp || '584242098250').replace(/[^0-9]/g, '')}?text=${encodeURIComponent(`Hola Admin Fidely, solicito actualizar el monto de consumo mínimo por sello de mi tienda "${safeStore.name}" (ID: ${safeStore.id}). Monto actual: US$${parseFloat(minPurchaseForStamp || 0).toFixed(2)}.`)}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
                           style={{
-                            padding: '5px 8px',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '5px',
+                            padding: '5px 10px',
                             borderRadius: '8px',
-                            fontSize: '0.72rem',
+                            background: '#70092B',
+                            color: '#FFFFFF',
                             fontWeight: 800,
-                            cursor: 'pointer',
-                            border: parseFloat(minPurchaseForStamp) === preset ? '1.5px solid var(--c-primary)' : '1px solid #E5E7EB',
-                            background: parseFloat(minPurchaseForStamp) === preset ? 'var(--c-secondary-soft)' : '#FFFFFF',
-                            color: parseFloat(minPurchaseForStamp) === preset ? 'var(--c-primary)' : 'var(--text-muted)'
+                            fontSize: '0.70rem',
+                            textDecoration: 'none'
                           }}
                         >
-                          ${preset}
-                        </button>
-                      ))}
-                    </div>
+                          <span>📩 Solicitar cambio al Panel Admin</span>
+                        </a>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -2259,7 +2283,7 @@ export default function StoreProfileModal({
                     value={stampCondition}
                     onChange={(e) => setStampCondition(e.target.value)}
                     placeholder="Ej. 1 sello por cada compra mayor a US$10.00 o 1 sello por servicio"
-                    style={{ width: '100%', boxSizing: 'border-box', padding: '8px 10px', borderRadius: '10px', border: '1px solid #EEDCD5', fontSize: '0.80rem', background: '#FFFFFF' }}
+                    style={{ width: '100%', boxSizing: 'border-box', padding: '8px 10px', borderRadius: '10px', border: '1px solid #E2E8F0', fontSize: '0.80rem', background: '#FFFFFF' }}
                   />
                 </div>
 
@@ -2353,8 +2377,8 @@ export default function StoreProfileModal({
                             flex: 1,
                             padding: '9px 12px',
                             borderRadius: '12px',
-                            border: isSelected ? '2px solid var(--c-primary)' : '1px solid #EEDCD5',
-                            background: isSelected ? 'var(--c-primary)' : '#FAF8F5',
+                            border: isSelected ? '2px solid var(--c-primary)' : '1px solid #E2E8F0',
+                            background: isSelected ? 'var(--c-primary)' : '#F8FAFC',
                             color: isSelected ? '#FFFFFF' : 'var(--text-main)',
                             fontSize: '0.78rem',
                             fontWeight: 800,
@@ -2387,7 +2411,7 @@ export default function StoreProfileModal({
 
                 {/* Configuración GPS & Geocerca de la Sucursal Seleccionada */}
                 <div style={{
-                  background: geofenceEnabled ? 'linear-gradient(135deg, rgba(222, 139, 118, 0.08) 0%, rgba(250, 248, 245, 0.9) 100%)' : '#FAF8F5',
+                  background: geofenceEnabled ? 'linear-gradient(135deg, rgba(222, 139, 118, 0.08) 0%, rgba(250, 248, 245, 0.9) 100%)' : '#F8FAFC',
                   border: `1.5px solid ${geofenceEnabled && hasCurrentCoords ? '#DE8B76' : '#EDE2D5'}`,
                   borderRadius: '18px',
                   padding: '18px',
@@ -2452,7 +2476,7 @@ export default function StoreProfileModal({
                         value={currentLoc.name || ''}
                         onChange={(e) => updateCurrentLocation({ name: e.target.value })}
                         placeholder={activeLocationIndex === 0 ? 'Ej. Sede Principal o Local Centro' : 'Ej. Sucursal Las Mercedes'}
-                        style={{ width: '100%', boxSizing: 'border-box', padding: '8px 10px', borderRadius: '10px', border: '1px solid #EEDCD5', fontSize: '0.80rem', background: '#FFFFFF' }}
+                        style={{ width: '100%', boxSizing: 'border-box', padding: '8px 10px', borderRadius: '10px', border: '1px solid #E2E8F0', fontSize: '0.80rem', background: '#FFFFFF' }}
                       />
                     </div>
                     <div>
@@ -2464,7 +2488,7 @@ export default function StoreProfileModal({
                         value={currentLoc.address || ''}
                         onChange={(e) => updateCurrentLocation({ address: e.target.value })}
                         placeholder="Ej. Av. Francisco de Miranda, Centro Comercial..."
-                        style={{ width: '100%', boxSizing: 'border-box', padding: '8px 10px', borderRadius: '10px', border: '1px solid #EEDCD5', fontSize: '0.80rem', background: '#FFFFFF' }}
+                        style={{ width: '100%', boxSizing: 'border-box', padding: '8px 10px', borderRadius: '10px', border: '1px solid #E2E8F0', fontSize: '0.80rem', background: '#FFFFFF' }}
                       />
                     </div>
                   </div>
@@ -2485,7 +2509,7 @@ export default function StoreProfileModal({
                   {/* Alternativa: Pegar enlace o coordenadas directas de Google Maps */}
                   <div style={{
                     background: '#FFFFFF',
-                    border: '1px solid #EEDCD5',
+                    border: '1px solid #E2E8F0',
                     borderRadius: '14px',
                     padding: '12px',
                     marginBottom: '14px'
@@ -2506,9 +2530,9 @@ export default function StoreProfileModal({
                           minWidth: 0,
                           padding: '7px 10px',
                           borderRadius: '8px',
-                          border: '1px solid #EEDCD5',
+                          border: '1px solid #E2E8F0',
                           fontSize: '0.74rem',
-                          background: '#FAF8F5'
+                          background: '#F8FAFC'
                         }}
                       />
                       <button
@@ -2534,7 +2558,7 @@ export default function StoreProfileModal({
                         value={currentLoc.latitude !== undefined && currentLoc.latitude !== null ? currentLoc.latitude : ''}
                         onChange={(e) => updateCurrentLocation({ latitude: e.target.value })}
                         placeholder="Ej. 10.480612"
-                        style={{ width: '100%', boxSizing: 'border-box', padding: '8px 10px', borderRadius: '10px', border: '1px solid #EEDCD5', fontSize: '0.82rem', background: '#FFFFFF' }}
+                        style={{ width: '100%', boxSizing: 'border-box', padding: '8px 10px', borderRadius: '10px', border: '1px solid #E2E8F0', fontSize: '0.82rem', background: '#FFFFFF' }}
                       />
                     </div>
 
@@ -2548,7 +2572,7 @@ export default function StoreProfileModal({
                         value={currentLoc.longitude !== undefined && currentLoc.longitude !== null ? currentLoc.longitude : ''}
                         onChange={(e) => updateCurrentLocation({ longitude: e.target.value })}
                         placeholder="Ej. -66.903611"
-                        style={{ width: '100%', boxSizing: 'border-box', padding: '8px 10px', borderRadius: '10px', border: '1px solid #EEDCD5', fontSize: '0.82rem', background: '#FFFFFF' }}
+                        style={{ width: '100%', boxSizing: 'border-box', padding: '8px 10px', borderRadius: '10px', border: '1px solid #E2E8F0', fontSize: '0.82rem', background: '#FFFFFF' }}
                       />
                     </div>
                   </div>
@@ -2598,7 +2622,7 @@ export default function StoreProfileModal({
                           style={{
                             padding: '5px 10px',
                             borderRadius: '8px',
-                            border: Number(currentLoc.radiusMeters || 150) === r.value ? '1.5px solid var(--c-primary)' : '1px solid #EEDCD5',
+                            border: Number(currentLoc.radiusMeters || 150) === r.value ? '1.5px solid var(--c-primary)' : '1px solid #E2E8F0',
                             background: Number(currentLoc.radiusMeters || 150) === r.value ? 'var(--c-primary)' : '#FFFFFF',
                             color: Number(currentLoc.radiusMeters || 150) === r.value ? '#FFFFFF' : 'var(--text-main)',
                             fontSize: '0.72rem',
@@ -2627,7 +2651,7 @@ export default function StoreProfileModal({
                         boxSizing: 'border-box',
                         padding: '8px 10px',
                         borderRadius: '10px',
-                        border: '1px solid #EEDCD5',
+                        border: '1px solid #E2E8F0',
                         fontSize: '0.80rem',
                         background: '#FFFFFF'
                       }}
@@ -2674,13 +2698,12 @@ export default function StoreProfileModal({
           })()}
 
           {/* Action Buttons */}
-          <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end', paddingTop: '10px', borderTop: '1px solid #EDE2D5', alignItems: 'center' }}>
+          <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end', paddingTop: '14px', borderTop: '1px solid #EAE0DA', alignItems: 'center', marginTop: '8px' }}>
             {!isMandatoryFirstTime && (
               <button
                 type="button"
                 onClick={onClose}
                 className="btn btn-secondary"
-                style={{ padding: '9px 18px', fontSize: '0.82rem', borderRadius: '12px' }}
               >
                 Cancelar
               </button>
@@ -2689,20 +2712,9 @@ export default function StoreProfileModal({
               type="submit"
               disabled={isSaving}
               className="btn btn-primary"
-              style={{
-                padding: isMandatoryFirstTime ? '11px 26px' : '9px 24px',
-                fontSize: '0.85rem',
-                fontWeight: 900,
-                borderRadius: '12px',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '8px',
-                background: 'linear-gradient(135deg, #70092B 0%, #9C382A 100%)',
-                boxShadow: '0 4px 14px rgba(112, 9, 43, 0.35)'
-              }}
             >
               <CheckCircle2 size={16} />
-              <span>{isSaving ? 'Guardando y Activando...' : (isMandatoryFirstTime ? '🚀 Guardar y Activar Tarjeta de Fidelidad' : 'Guardar Cambios')}</span>
+              <span>{isSaving ? 'Guardando y Activando...' : (isMandatoryFirstTime ? 'Guardar y Activar Tarjeta' : 'Guardar Cambios')}</span>
             </button>
           </div>
         </form>

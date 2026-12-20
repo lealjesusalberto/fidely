@@ -1343,7 +1343,8 @@ export default function AdminPanelView({
       email: '',
       cashbackPercent: config?.defaultCashbackPercent ?? 5.0,
       canEditPercent: false,
-      commissionPercent: ''
+      commissionPercent: '',
+      minPurchaseForStamp: ''
     });
     setShowStoreModal(true);
   };
@@ -1360,7 +1361,8 @@ export default function AdminPanelView({
       email: st.email || '',
       cashbackPercent: st.cashbackPercent ?? config?.defaultCashbackPercent ?? 5.0,
       canEditPercent: Boolean(st.canEditPercent),
-      commissionPercent: (st.commissionPercent !== undefined && st.commissionPercent !== null && st.commissionPercent !== '') ? st.commissionPercent : ''
+      commissionPercent: (st.commissionPercent !== undefined && st.commissionPercent !== null && st.commissionPercent !== '') ? st.commissionPercent : '',
+      minPurchaseForStamp: (st.minPurchaseForStamp ?? st.minPurchaseUsd ?? '') !== '' ? (st.minPurchaseForStamp ?? st.minPurchaseUsd) : ''
     });
     setShowStoreModal(true);
   };
@@ -1380,7 +1382,17 @@ export default function AdminPanelView({
         ? Math.max(0, Math.min(50, parseFloat(storeForm.commissionPercent)))
         : null;
 
+    const parsedMinPurchase =
+      storeForm.minPurchaseForStamp !== undefined &&
+      storeForm.minPurchaseForStamp !== null &&
+      String(storeForm.minPurchaseForStamp).trim() !== '' &&
+      !Number.isNaN(parseFloat(storeForm.minPurchaseForStamp))
+        ? Math.max(0, parseFloat(storeForm.minPurchaseForStamp))
+        : null;
+
     if (editingStore) {
+      const prevMinPurchase = editingStore.minPurchaseForStamp ?? editingStore.minPurchaseUsd ?? null;
+      const minPurchaseChanged = parsedMinPurchase !== null && parsedMinPurchase !== parseFloat(prevMinPurchase);
       const updated = {
         ...editingStore,
         name: storeForm.name.trim(),
@@ -1393,6 +1405,13 @@ export default function AdminPanelView({
         cashbackPercent: parseFloat(storeForm.cashbackPercent || config?.defaultCashbackPercent || 5.0),
         canEditPercent: Boolean(storeForm.canEditPercent),
         commissionPercent: parsedCustomCommission,
+        ...(parsedMinPurchase !== null ? {
+          minPurchaseForStamp: parsedMinPurchase,
+          minPurchaseUsd: parsedMinPurchase,
+          minPurchaseLocked: true,
+          minPurchaseUpdatedAt: minPurchaseChanged ? new Date().toISOString() : (editingStore.minPurchaseUpdatedAt || new Date().toISOString()),
+          ...(minPurchaseChanged ? { stampCondition: `1 sello por cada compra a partir de US${parsedMinPurchase.toFixed(2)}` } : {})
+        } : {}),
         updatedAt: new Date().toISOString()
       };
       await saveStore(updated);
@@ -8345,6 +8364,40 @@ service cloud.firestore {
                   Déjalo vacío para aplicar automáticamente el % de la categoría ({storeForm.category || 'Comercio'}). Si escribes un valor, se fijará solo para esta tienda.
                 </span>
               </div>
+
+              {editingStore && (
+                <div style={{ marginBottom: '16px', padding: '12px 14px', borderRadius: '12px', background: '#EEF2FF', border: '1px solid #C7D2FE' }}>
+                  <label className="form-label" style={{ fontSize: '0.82rem', fontWeight: 700, display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', color: '#3730A3' }}>
+                    <span>💵 Consumo Mínimo por Sello (US$)</span>
+                    <span style={{ fontSize: '0.70rem', fontWeight: 800, color: '#4338CA' }}>
+                      Política: 1 cambio cada 2 meses
+                    </span>
+                  </label>
+                  <div style={{ position: 'relative' }}>
+                    <span style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', fontWeight: 800, color: '#4338CA' }}>US$</span>
+                    <input
+                      type="number"
+                      step="0.5"
+                      min="0"
+                      placeholder={`Base plataforma (US$${parseFloat(config?.minPurchaseUsd ?? 5).toFixed(2)})`}
+                      value={storeForm.minPurchaseForStamp ?? ''}
+                      onChange={(e) => setStoreForm({ ...storeForm, minPurchaseForStamp: e.target.value })}
+                      className="form-input"
+                      style={{ width: '100%', padding: '10px 12px 10px 44px', borderRadius: '10px', border: '1.5px solid #A5B4FC', background: '#FFFFFF' }}
+                    />
+                  </div>
+                  <span style={{ fontSize: '0.70rem', color: '#4338CA', marginTop: '4px', display: 'block', lineHeight: 1.35 }}>
+                    La tienda no puede cambiar este valor después de fijarlo por primera vez; solo se actualiza desde aquí 1 vez cada 2 meses.
+                    {editingStore.minPurchaseUpdatedAt && (() => {
+                      const lastDate = new Date(editingStore.minPurchaseUpdatedAt);
+                      if (Number.isNaN(lastDate.getTime())) return null;
+                      const daysSince = Math.floor((Date.now() - lastDate.getTime()) / (1000 * 60 * 60 * 24));
+                      const daysLeft = Math.max(0, 60 - daysSince);
+                      return ` Último ajuste: ${lastDate.toLocaleDateString('es-VE')}${daysLeft > 0 ? ` (faltan ${daysLeft} días para el próximo cambio)` : ' (ya cumplió 2 meses)'}.`;
+                    })()}
+                  </span>
+                </div>
+              )}
 
               {editingStore && (
                 <div style={{
