@@ -3,7 +3,8 @@ import QRCodeDisplay from './QRCodeDisplay';
 import QRCameraScanner from './QRCameraScanner';
 import { fireRedemptionConfetti } from '../utils/confetti';
 import { saveRedemption, saveClient, claimStorePromotionCoupon } from '../firebase/firestoreService';
-import { isStoreSubscriptionBlocked } from '../utils/subscriptionUtils';
+import { isStoreSubscriptionBlocked, MAX_STAMPS_PER_CARD, WELCOME_GIFT_STAMPS } from '../utils/subscriptionUtils';
+import { buildReferralShareUrl, getClientReferralCode, canReferInStore } from '../utils/referralUtils';
 import {
   Coffee,
   ShoppingBag,
@@ -177,6 +178,35 @@ export default function ClientPortalView({
   const [isClaimingPromoId, setIsClaimingPromoId] = useState(null);
   const [showConecta2Banner, setShowConecta2Banner] = useState(true);
 
+  // Persistir en Firestore los 2 sellos iniciales de regalo en tarjetas del primer ciclo que aún tengan < 2
+  useEffect(() => {
+    if (!selectedClient?.id || !Array.isArray(selectedClient.loyaltyCards)) return;
+    let changed = false;
+    const upgradedCards = selectedClient.loyaltyCards.map((c) => {
+      const hasRedeemed = Number(c.completedCycles || 0) > 0;
+      const cur = Number(c.currentStamps || 0);
+      if (!hasRedeemed && cur < WELCOME_GIFT_STAMPS) {
+        changed = true;
+        return { ...c, currentStamps: WELCOME_GIFT_STAMPS };
+      }
+      return c;
+    });
+    const needsCode = !selectedClient.codigo_referido;
+    if (changed || needsCode) {
+      const refCode = selectedClient.codigo_referido || getClientReferralCode(selectedClient);
+      const updatedClient = {
+        ...selectedClient,
+        codigo_referido: refCode,
+        referralCode: refCode,
+        loyaltyCards: upgradedCards
+      };
+      if (setClients) {
+        setClients(prev => prev.map(c => c.id === updatedClient.id ? updatedClient : c));
+      }
+      saveClient(updatedClient);
+    }
+  }, [selectedClient?.id, selectedClient?.loyaltyCards]);
+
   // Escuchar promociones activas desde Firestore
   useEffect(() => {
     if (!db) return;
@@ -278,15 +308,15 @@ export default function ClientPortalView({
   const [isSavingProfile, setIsSavingProfile] = useState(false);
 
   useEffect(() => {
-    if (selectedClient) {
+    if (showEditProfileModal && selectedClient) {
       setProfileForm({
         name: selectedClient.name || '',
-        docId: selectedClient.docId || '',
+        docId: selectedClient.docId || selectedClient.cedula || '',
         phone: selectedClient.phone || '',
         birthDate: selectedClient.birthDate || selectedClient.fecha_nacimiento || ''
       });
     }
-  }, [selectedClient]);
+  }, [showEditProfileModal, selectedClient?.id]);
 
   const isProfileIncomplete = useMemo(() => {
     const doc = String(selectedClient?.docId || '').trim();
@@ -321,8 +351,10 @@ export default function ClientPortalView({
     setIsSavingProfile(true);
     const updatedClient = {
       ...selectedClient,
+      id: selectedClient.id || selectedClient.firebaseUid,
       name: cleanName,
       docId: cleanDoc,
+      cedula: cleanDoc,
       phone: cleanPhone,
       birthDate: cleanBirth,
       fecha_nacimiento: cleanBirth,
@@ -331,7 +363,11 @@ export default function ClientPortalView({
     };
 
     try {
-      await saveClient(updatedClient);
+      const saveRes = await saveClient(updatedClient);
+      if (saveRes && saveRes.success === false) {
+        if (onNotify) onNotify('No se pudo guardar en la nube: ' + (saveRes.error?.message || 'intenta nuevamente'), 'error');
+        return;
+      }
       if (setClients) {
         setClients(prev => prev.map(c => c.id === updatedClient.id ? updatedClient : c));
       }
@@ -511,7 +547,13 @@ export default function ClientPortalView({
           sessionStorage.setItem(lastAlertKey, String(now));
 
           const matchingCard = (selectedClient?.loyaltyCards || []).find(c => c.storeId === store.id);
-          const currentStamps = matchingCard ? (matchingCard.currentStamps || 0) : 0;
+          if (!matchingCard) {
+            break;
+          }
+          const rawCardStamps = Number(matchingCard.currentStamps || 0);
+          const currentStamps = !(Number(matchingCard.completedCycles || 0) > 0)
+            ? Math.max(WELCOME_GIFT_STAMPS, rawCardStamps)
+            : rawCardStamps;
           const targetStamps = (matchingCard && matchingCard.stampsTarget) ? matchingCard.stampsTarget : (store.stampsTarget || 6);
           const missingStamps = Math.max(0, targetStamps - currentStamps);
 
@@ -722,7 +764,13 @@ export default function ClientPortalView({
         const storeRadius = Math.min(500, Math.max(50, Number(loc.radiusMeters || store.geofenceRadius || store.radiusMeters || 150)));
         if (dist != null && dist <= storeRadius) {
           const matchingCard = (selectedClient?.loyaltyCards || []).find(c => c.storeId === store.id);
-          const currentStamps = matchingCard ? (matchingCard.currentStamps || 0) : 0;
+          if (!matchingCard) {
+            break;
+          }
+          const rawCardStamps = Number(matchingCard.currentStamps || 0);
+          const currentStamps = !(Number(matchingCard.completedCycles || 0) > 0)
+            ? Math.max(WELCOME_GIFT_STAMPS, rawCardStamps)
+            : rawCardStamps;
           const targetStamps = (matchingCard && matchingCard.stampsTarget) ? matchingCard.stampsTarget : (store.stampsTarget || 6);
           const missingStamps = Math.max(0, targetStamps - currentStamps);
           const branchTitle = loc.name && loc.name !== store.name ? `${store.name} (${loc.name})` : (store.name || 'Comercio Aliado');
@@ -772,8 +820,14 @@ export default function ClientPortalView({
     .map(c => {
       const liveStore = approvedStores.find(s => s.id === c.storeId);
       if (!liveStore) return c;
+      const liveTarget = Number(liveStore.stampsTarget || liveStore.targetStamps || c.stampsTarget || 6);
+      const rawCurrent = Number(c.currentStamps || 0);
+      const normalizedCurrent = !(Number(c.completedCycles || 0) > 0)
+        ? Math.min(liveTarget, Math.max(WELCOME_GIFT_STAMPS, rawCurrent))
+        : rawCurrent;
       return {
         ...c,
+        currentStamps: normalizedCurrent,
         storeName: liveStore.name || c.storeName,
         storeCategory: liveStore.category || c.storeCategory || c.category,
         category: liveStore.category || c.category,
@@ -4527,8 +4581,11 @@ export default function ClientPortalView({
               }}>
                 {filteredStoresList.map(st => {
                   const storeCard = (selectedClient?.loyaltyCards || []).find(c => c.storeId === st.id);
-                  const currentStamps = storeCard ? (storeCard.currentStamps || 0) : 0;
-                  const targetStamps = (storeCard && storeCard.stampsTarget) ? storeCard.stampsTarget : (st.stampsTarget || 6);
+                  const rawStamps = storeCard ? Number(storeCard.currentStamps || 0) : 0;
+                  const currentStamps = (!storeCard || !(Number(storeCard.completedCycles || 0) > 0))
+                    ? Math.max(WELCOME_GIFT_STAMPS, rawStamps)
+                    : rawStamps;
+                  const targetStamps = Number(st.stampsTarget || st.targetStamps || storeCard?.stampsTarget || 6);
 
                   const cardRewards = (st.stampRewards && st.stampRewards.length > 0)
                     ? st.stampRewards
@@ -4644,7 +4701,7 @@ export default function ClientPortalView({
                             type="button"
                             onClick={() => {
                               const cardToView = storeCard || {
-                                ...createStoreLoyaltyCard(st, selectedClient, 0),
+                                ...createStoreLoyaltyCard(st, selectedClient, WELCOME_GIFT_STAMPS),
                                 isAcquired: false
                               };
                               setSelectedCardForModal(cardToView);
@@ -4672,7 +4729,7 @@ export default function ClientPortalView({
                           <button
                             type="button"
                             onClick={() => {
-                              const cardToView = storeCard || createStoreLoyaltyCard(st, selectedClient, 0);
+                              const cardToView = storeCard || createStoreLoyaltyCard(st, selectedClient, WELCOME_GIFT_STAMPS);
                               setSelectedCardForModal(cardToView);
                               setShowCardModal(true);
                             }}
@@ -4746,9 +4803,16 @@ export default function ClientPortalView({
               borderRadius: '28px',
               maxWidth: '430px',
               width: '100%',
-              background: selectedCardForModal
-                ? `linear-gradient(135deg, ${(allStores.find(s => s.id === selectedCardForModal.storeId)?.cardColor || selectedCardForModal.cardColor || '#9C382A')} 0%, ${(allStores.find(s => s.id === selectedCardForModal.storeId)?.cardGradient || selectedCardForModal.cardGradient || '#DE8B76')} 100%)`
-                : '#FFFFFF',
+              background: (() => {
+                if (!selectedCardForModal) return '#FFFFFF';
+                const live = allStores.find(s => s.id === selectedCardForModal.storeId);
+                const grad = live?.cardGradient || live?.design?.cardGradient || selectedCardForModal.cardGradient;
+                const col = live?.cardColor || live?.design?.cardColor || selectedCardForModal.cardColor || '#70092B';
+                if (grad && (String(grad).includes('gradient') || String(grad).startsWith('#'))) {
+                  return String(grad).includes('gradient') ? grad : `linear-gradient(135deg, ${col} 0%, ${grad} 100%)`;
+                }
+                return `linear-gradient(135deg, ${col} 0%, #14050B 100%)`;
+              })(),
               color: selectedCardForModal ? '#FFFFFF' : 'var(--text-main)',
               boxShadow: '0 20px 50px rgba(0,0,0,0.25)',
               position: 'relative',
@@ -4791,7 +4855,7 @@ export default function ClientPortalView({
                 stampRewards: (Array.isArray(liveStore.stampRewards) && liveStore.stampRewards.length > 0)
                   ? liveStore.stampRewards
                   : selectedCardForModal.stampRewards,
-                stampIcon: liveStore.stampIcon || selectedCardForModal.stampIcon || 'scissors'
+                stampIcon: liveStore.stampIcon || liveStore.design?.stampIcon || selectedCardForModal.stampIcon || 'star'
               } : selectedCardForModal;
 
               const isAcquired = (selectedClient?.loyaltyCards || []).some(c => c.storeId === card.storeId);
@@ -4926,6 +4990,14 @@ export default function ClientPortalView({
                     </div>
 
                     {/* Lista de premios con estado */}
+                    {(() => {
+                      const hasPendingCardClaim = (redemptions || []).some(r =>
+                        (r.clientId === selectedClient?.id || (selectedClient?.cedula && r.clientDocId && String(r.clientDocId) === String(selectedClient?.cedula))) &&
+                        (r.storeId === card.storeId || (card.storeName && r.storeName && r.storeName.toLowerCase() === card.storeName.toLowerCase())) &&
+                        r.status === 'PENDIENTE' &&
+                        r.type === 'STAMP_REWARD_CLAIM'
+                      );
+                      return (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginBottom: '10px', textAlign: 'left' }}>
                       {sortedMRewards.map((rew, i) => {
                         const canClaim = mCurrentStamps > 0 && Number(rew.stamps) > 0 && mCurrentStamps >= Number(rew.stamps) && isAcquired;
@@ -4947,6 +5019,21 @@ export default function ClientPortalView({
                               </strong>
                             </span>
                             {canClaim ? (
+                              hasPendingCardClaim ? (
+                                <span style={{
+                                  background: 'rgba(245, 158, 11, 0.9)',
+                                  color: '#FFFFFF',
+                                  borderRadius: '6px',
+                                  padding: '3px 8px',
+                                  fontSize: '0.62rem',
+                                  fontWeight: 900,
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px'
+                                }}>
+                                  ⏳ En caja
+                                </span>
+                              ) : (
                               <button
                                 type="button"
                                 onClick={() => handleRequestStampRewardClaim(card, rew)}
@@ -4967,6 +5054,7 @@ export default function ClientPortalView({
                               >
                                 <span>🎁 Canjear</span>
                               </button>
+                              )
                             ) : (
                               <span style={{
                                 fontSize: '0.62rem',
@@ -4981,6 +5069,8 @@ export default function ClientPortalView({
                         );
                       })}
                     </div>
+                      );
+                    })()}
 
                     <div style={{ display: 'flex', gap: '6px', justifyContent: 'center', flexWrap: 'wrap' }}>
                       {Array.from({ length: mTargetStamps }).map((_, idx) => {
@@ -5096,9 +5186,60 @@ export default function ClientPortalView({
                   </div>
 
                   {isAcquired ? (
-                    <p style={{ fontSize: '0.74rem', opacity: 0.9, lineHeight: 1.35, margin: '8px 0 0 0' }}>
-                      Acumula sellos en <strong>{card.storeName}</strong> en cada visita indicando tu número de cédula en caja.
-                    </p>
+                    <div style={{ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                      <p style={{ fontSize: '0.74rem', opacity: 0.9, lineHeight: 1.35, margin: 0 }}>
+                        Acumula sellos en <strong>{card.storeName}</strong> en cada visita indicando tu número de cédula en caja.
+                      </p>
+                      {(mCurrentStamps >= WELCOME_GIFT_STAMPS + 1 || Number(card.completedCycles || 0) > 0 || canReferInStore(selectedClient, card.storeId)) ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const shareUrl = buildReferralShareUrl(selectedClient, card.storeId);
+                            const refCode = getClientReferralCode(selectedClient);
+                            if (navigator?.clipboard?.writeText) {
+                              navigator.clipboard.writeText(shareUrl);
+                            }
+                            const msg = encodeURIComponent(
+                              `¡Hola! Regístrate gratis en ${card.storeName} con mi enlace de referido (código ${refCode}) y empieza con 2 sellos de regalo: ${shareUrl}`
+                            );
+                            window.open(`https://wa.me/?text=${msg}`, '_blank');
+                            if (onNotify) {
+                              onNotify(`Link de referido copiado (${refCode}). Ganarás +1 sello cuando tu amigo selle su primera compra.`, 'success');
+                            }
+                          }}
+                          className="btn"
+                          style={{
+                            width: '100%',
+                            padding: '10px 14px',
+                            borderRadius: '12px',
+                            background: 'rgba(255,255,255,0.16)',
+                            border: '1px solid rgba(255,255,255,0.35)',
+                            color: '#FFFFFF',
+                            fontSize: '0.78rem',
+                            fontWeight: 800,
+                            cursor: 'pointer',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            gap: '6px'
+                          }}
+                        >
+                          <span>🤝 Invitar Amigo (+1 Sello al comprar) • {getClientReferralCode(selectedClient)}</span>
+                        </button>
+                      ) : (
+                        <div style={{
+                          padding: '8px 12px',
+                          borderRadius: '10px',
+                          background: 'rgba(0,0,0,0.22)',
+                          border: '1px dashed rgba(255,255,255,0.28)',
+                          fontSize: '0.72rem',
+                          fontWeight: 700,
+                          color: 'rgba(255,255,255,0.88)'
+                        }}>
+                          🔒 Realiza tu 1ra compra aquí (3er sello) para activar tus invitaciones de referido.
+                        </div>
+                      )}
+                    </div>
                   ) : (
                     <div style={{ marginTop: '10px' }}>
                       <button
@@ -5342,8 +5483,8 @@ export default function ClientPortalView({
               const targetStore = allStores.find(s => s.id === scannedStoreId) || allStores[0] || { id: 'ONLINE', name: 'Tienda Oficial' };
               const storeCard = clientLoyaltyCards.find(c => c.storeId === targetStore.id) || {
                 storeName: targetStore.name,
-                currentStamps: 0,
-                stampsTarget: targetStore.stampsTarget || 6,
+                currentStamps: WELCOME_GIFT_STAMPS,
+                stampsTarget: Math.min(MAX_STAMPS_PER_CARD, Number(targetStore.stampsTarget || 6)),
                 rewardTitle: targetStore.rewardTitle || 'Premio de Fidelidad'
               };
               const cur = Number(storeCard.currentStamps || 0);
