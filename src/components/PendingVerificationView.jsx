@@ -16,7 +16,8 @@ import {
   CreditCard,
   MessageCircle,
   ExternalLink,
-  Star
+  Star,
+  Copy
 } from 'lucide-react';
 import StoreOnboardingModal from './StoreOnboardingModal';
 import StoreLogoBadge from './StoreLogoBadge';
@@ -28,6 +29,7 @@ export default function PendingVerificationView({
   stores = [],
   clients = [],
   config = {},
+  dolarRateInfo = null,
   onUpdateClient,
   onNotify,
   onRefresh,
@@ -71,15 +73,11 @@ export default function PendingVerificationView({
     }
   }, [stores, clients, data, isStore, onProceed]);
 
-  // Enlace directo a WhatsApp del Administrador con mensaje prellenado
-  const adminWhatsAppNumber = String(
-    config?.supportWhatsapp || 
-    config?.subscriptionPagoMovilPhone || 
-    '584242098250'
-  ).replace(/[^0-9]/g, '');
+  // Enlace directo a WhatsApp del Administrador con mensaje prellenado (04221485552 -> 584221485552)
+  const adminWhatsAppNumber = '584221485552';
 
   const whatsAppMessage = encodeURIComponent(
-    `Hola equipo de fidely CLUB 👋 Acabo de registrar mi tienda "${name}" (${data?.id || 'Nuevo'}). Por favor, ¿podrían verificar y activar mi acceso?`
+    `Hola equipo de fidely CLUB 👋 Acabo de registrar mi tienda "${name}" (${data?.id || 'Nuevo'}). Solicito mi activación y configuración de tarjeta digital.`
   );
 
   const whatsAppUrl = `https://wa.me/${adminWhatsAppNumber}?text=${whatsAppMessage}`;
@@ -126,17 +124,17 @@ export default function PendingVerificationView({
       alignItems: 'center',
       justifyContent: 'center',
       padding: '24px 16px',
-      background: 'radial-gradient(ellipse at top, rgba(222, 139, 118, 0.12) 0%, #FAF8F5 70%)',
+      background: 'var(--bg-app, #F9EEF2)',
       fontFamily: 'var(--font-body)'
     }}>
       <div style={{
-        maxWidth: '560px',
+        maxWidth: '580px',
         width: '100%',
         background: '#FFFFFF',
         borderRadius: '24px',
-        border: '1px solid #EDE2D5',
-        boxShadow: '0 20px 50px rgba(0, 0, 0, 0.08)',
-        padding: '36px 32px',
+        border: '1px solid var(--border-subtle, #EBD8DF)',
+        boxShadow: '0 20px 50px rgba(42, 8, 20, 0.08)',
+        padding: '32px 28px',
         textAlign: 'center',
         position: 'relative'
       }}>
@@ -221,7 +219,7 @@ export default function PendingVerificationView({
           {isRejected
             ? `Tu solicitud para "${name}" ha sido revisada por la administración y no fue aprobada para operar en fidely CLUB.`
             : isStore
-              ? `Hola, "${name}". Tu registro como tienda aliada ha sido recibido exitosamente. Antes de habilitar la emisión de sellos y terminal POS en tu mostrador, el Administrador del sistema verificará tus datos comerciales por seguridad.`
+              ? `Hola, "${name}". Tu registro como tienda aliada ha sido recibido. Solicita tu activación y configuración por WhatsApp para habilitar tu tarjeta digital y terminal POS.`
               : `Hola, ${name}. Tu registro como nuevo socio de fidely CLUB ha sido recibido. El administrador activará tu cuenta en breve para que puedas comenzar a acumular sellos y premios.`}
         </p>
 
@@ -322,16 +320,16 @@ export default function PendingVerificationView({
                   width: '32px',
                   height: '32px',
                   borderRadius: '50%',
-                  border: idx === 0 ? '2px solid #F59E0B' : '1.5px dashed rgba(255,255,255,0.4)',
-                  background: idx === 0 ? 'rgba(245, 158, 11, 0.2)' : 'transparent',
+                  border: idx < 2 ? '2px solid #F5B700' : '1.5px dashed rgba(255,255,255,0.4)',
+                  background: idx < 2 ? 'rgba(245, 183, 0, 0.22)' : 'transparent',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
                   fontSize: '0.70rem',
                   fontWeight: 800,
-                  color: idx === 0 ? '#FCD34D' : 'rgba(255,255,255,0.6)'
+                  color: idx < 2 ? '#FDE047' : 'rgba(255,255,255,0.6)'
                 }}>
-                  {idx === 0 ? '★' : idx + 1}
+                  {idx < 2 ? '★' : idx + 1}
                 </div>
               ))}
             </div>
@@ -342,13 +340,14 @@ export default function PendingVerificationView({
           </div>
         )}
 
-        {/* 3. BOTÓN DIRECTO DE WHATSAPP PARA ACTIVACIÓN RÁPIDA */}
+        {/* 3. BOTÓN DIRECTO DE WHATSAPP PARA ACTIVACIÓN Y CONFIGURACIÓN */}
         {isStore && !isRejected && (
           <div style={{ marginBottom: '20px' }}>
             <a
               href={whatsAppUrl}
               target="_blank"
               rel="noopener noreferrer"
+              className="btn"
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -356,21 +355,20 @@ export default function PendingVerificationView({
                 gap: '8px',
                 width: '100%',
                 padding: '12px 18px',
-                borderRadius: '12px',
+                borderRadius: '999px',
                 background: '#16A34A',
                 color: '#FFFFFF',
                 fontWeight: 800,
                 fontSize: '0.88rem',
                 textDecoration: 'none',
-                boxShadow: '0 4px 14px rgba(22, 163, 74, 0.3)',
-                transition: 'all 0.15s ease'
+                boxShadow: '0 4px 14px rgba(22, 163, 74, 0.28)'
               }}
             >
               <MessageCircle size={18} />
-              <span>💬 Solicitar Activación Inmediata por WhatsApp</span>
+              <span>Solicitar Activación y Configuración por WhatsApp</span>
             </a>
-            <div style={{ fontSize: '0.70rem', color: 'var(--text-muted)', marginTop: '5px' }}>
-              Comunícate con soporte para agilizar tu activación en minutos.
+            <div style={{ fontSize: '0.70rem', color: 'var(--text-muted)', marginTop: '7px', textAlign: 'center' }}>
+              Comunícate con soporte para agilizar tu activación y configuración en minutos.
             </div>
           </div>
         )}
