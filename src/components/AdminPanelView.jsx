@@ -1697,6 +1697,8 @@ export default function AdminPanelView({
     date: new Date().toISOString().slice(0, 10)
   });
   const [isSavingExpense, setIsSavingExpense] = useState(false);
+  const [showAllStorePerformance, setShowAllStorePerformance] = useState(false);
+  const [perfSearch, setPerfSearch] = useState('');
 
   useEffect(() => {
     const unsub = subscribeCollection(
@@ -2595,10 +2597,13 @@ service cloud.firestore {
             
             {/* Store Performance */}
             <div className="glass-panel" style={{ padding: '22px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', flexWrap: 'wrap', gap: '8px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
                 <h3 style={{ fontSize: '1.05rem', fontWeight: 800, margin: 0, display: 'flex', alignItems: 'center', gap: '6px' }}>
                   <Store size={17} color="var(--c-primary)" />
-                  Rendimiento por Sucursal
+                  <span>Rendimiento por Sucursal</span>
+                  <span style={{ fontSize: '0.72rem', fontWeight: 800, color: 'var(--c-primary)', background: 'var(--c-secondary-soft)', padding: '2px 8px', borderRadius: '99px' }}>
+                    {stores.length}
+                  </span>
                 </h3>
                 <button
                   type="button"
@@ -2611,33 +2616,92 @@ service cloud.firestore {
                 </button>
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                {stores.map(store => {
-                  const storePurchases = purchases.filter(p => p.storeId === store.id && p.status === 'VALIDADA');
-                  const storeSales = storePurchases.reduce((acc, p) => acc + p.amountUsd, 0);
-                  const storePts = storePurchases.reduce((acc, p) => acc + p.pointsEarned, 0);
+              {stores.length > 5 && (
+                <div style={{ marginBottom: '10px' }}>
+                  <input
+                    type="text"
+                    placeholder="Buscar sucursal por nombre o ciudad..."
+                    value={perfSearch}
+                    onChange={(e) => setPerfSearch(e.target.value)}
+                    className="form-input"
+                    style={{ width: '100%', padding: '7px 12px', fontSize: '0.80rem', borderRadius: '10px' }}
+                  />
+                </div>
+              )}
 
-                  return (
-                    <div key={store.id} style={{ background: '#F4FBF7', padding: '12px 14px', borderRadius: 'var(--radius-md)' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                          <StoreLogoBadge store={store} size={36} borderRadius="10px" />
-                          <div>
-                            <strong style={{ fontSize: '0.88rem' }}>{store.name}</strong>
-                            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{store.manager} • {store.city}</div>
+              {(() => {
+                const q = perfSearch.trim().toLowerCase();
+                const rankedStores = (stores || [])
+                  .map(store => {
+                    const storePurchases = purchases.filter(p => p.storeId === store.id && p.status === 'VALIDADA');
+                    const storeSales = storePurchases.reduce((acc, p) => acc + (Number(p.amountUsd) || 0), 0);
+                    return { store, storePurchases, storeSales };
+                  })
+                  .filter(({ store }) => {
+                    if (!q) return true;
+                    return (
+                      (store.name || '').toLowerCase().includes(q) ||
+                      (store.city || '').toLowerCase().includes(q) ||
+                      (store.manager || '').toLowerCase().includes(q)
+                    );
+                  })
+                  .sort((a, b) => b.storeSales - a.storeSales || b.storePurchases.length - a.storePurchases.length);
+
+                const visibleStores = (showAllStorePerformance || q) ? rankedStores : rankedStores.slice(0, 5);
+                const hiddenCount = Math.max(0, rankedStores.length - 5);
+
+                return (
+                  <>
+                    <div style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '10px',
+                      maxHeight: (showAllStorePerformance && !q) ? '380px' : 'none',
+                      overflowY: (showAllStorePerformance && !q) ? 'auto' : 'visible',
+                      paddingRight: (showAllStorePerformance && !q) ? '4px' : 0
+                    }}>
+                      {visibleStores.length === 0 ? (
+                        <div style={{ textAlign: 'center', padding: '18px', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                          No se encontraron sucursales con "{perfSearch}".
+                        </div>
+                      ) : (
+                        visibleStores.map(({ store, storePurchases, storeSales }) => (
+                          <div key={store.id} style={{ background: '#F4FBF7', padding: '12px 14px', borderRadius: 'var(--radius-md)' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                <StoreLogoBadge store={store} size={36} borderRadius="10px" />
+                                <div>
+                                  <strong style={{ fontSize: '0.88rem' }}>{store.name}</strong>
+                                  <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{store.manager} • {store.city}</div>
+                                </div>
+                              </div>
+                              <div style={{ textAlign: 'right' }}>
+                                <span style={{ fontWeight: 800, fontSize: '0.94rem', color: 'var(--c-primary)' }}>
+                                  US${storeSales.toFixed(2)}
+                                </span>
+                                <div style={{ fontSize: '0.72rem', color: '#854D0E', fontWeight: 700 }}>{storePurchases.length} compras</div>
+                              </div>
+                            </div>
                           </div>
-                        </div>
-                        <div style={{ textAlign: 'right' }}>
-                          <span style={{ fontWeight: 800, fontSize: '0.94rem', color: 'var(--c-primary)' }}>
-                            US${storeSales.toFixed(2)}
-                          </span>
-                          <div style={{ fontSize: '0.72rem', color: '#854D0E', fontWeight: 700 }}>{storePurchases.length} compras</div>
-                        </div>
-                      </div>
+                        ))
+                      )}
                     </div>
-                  );
-                })}
-              </div>
+
+                    {!q && hiddenCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllStorePerformance(prev => !prev)}
+                        className="btn btn-secondary"
+                        style={{ width: '100%', marginTop: '12px', padding: '8px 12px', fontSize: '0.78rem', fontWeight: 800, borderRadius: '10px' }}
+                      >
+                        {showAllStorePerformance
+                          ? 'Mostrar solo Top 5'
+                          : `Ver todas las sucursales (+${hiddenCount} más)`}
+                      </button>
+                    )}
+                  </>
+                );
+              })()}
             </div>
 
             {/* Financial Program Economics */}
