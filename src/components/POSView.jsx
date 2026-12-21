@@ -22,6 +22,7 @@ import {
   Eye,
   AlertCircle,
   FileText,
+  HelpCircle,
   ChevronRight,
   Store,
   TicketPercent,
@@ -2992,7 +2993,8 @@ export default function POSView({
         ? 'Corte Requerido'
         : (storeSubDetails?.commissionOwedUsd > 0 ? `$${storeSubDetails.commissionOwedUsd.toFixed(2)}` : null),
       desc: 'Comisiones por canjes y pagos'
-    }
+    },
+    { id: 'HELP_LEGAL', label: 'Información & Ayuda', icon: HelpCircle, desc: 'Cómo funciona, % y términos' }
   ];
 
   return (
@@ -8494,6 +8496,186 @@ export default function POSView({
                   onNotify={onNotify}
                 />
               )}
+
+              {/* MODULE 9: INFORMACIÓN, AYUDA, CÁLCULO DE % Y TÉRMINOS LEGALES */}
+              {activeTab === 'HELP_LEGAL' && (() => {
+                const effectivePct = Number(storeSubDetails?.commissionPercent ?? 4);
+                const minStampUsd = parseFloat(safeStore.minPurchaseForStamp ?? safeStore.minPurchaseUsd ?? config?.minPurchaseUsd ?? 5) || 5;
+                const stampsExample = Number(safeStore.stampsTarget || 6);
+                const exampleTotalSpend = stampsExample * minStampUsd;
+                const exampleCommission = exampleTotalSpend * (effectivePct / 100);
+                const creditLimit = Number(storeSubDetails?.creditLimitUsd ?? config?.commissionCreditLimitUsd ?? 15);
+                const supportWa = String(config?.supportWhatsapp || '584242098250').replace(/[^0-9]/g, '');
+
+                return (
+                  <div style={{ maxWidth: '860px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '16px', paddingBottom: '28px' }}>
+                    {/* Cabecera */}
+                    <div style={{
+                      background: 'linear-gradient(135deg, #70092B 0%, #9C382A 100%)',
+                      color: '#FFFFFF',
+                      borderRadius: '18px',
+                      padding: '22px 24px',
+                      boxShadow: '0 8px 24px rgba(112, 9, 43, 0.16)'
+                    }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px' }}>
+                        <div>
+                          <div style={{ fontSize: '0.72rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.06em', opacity: 0.9 }}>
+                            Centro de Información • {safeStore.name}
+                          </div>
+                          <h2 style={{ margin: '4px 0 6px', fontSize: '1.35rem', fontWeight: 900 }}>
+                            Cómo funciona Fidely, Cálculo de Comisión y Términos de Uso
+                          </h2>
+                          <p style={{ margin: 0, fontSize: '0.84rem', opacity: 0.92, lineHeight: 1.45 }}>
+                            Consulta las reglas de operación de tu comercio, la fórmula exacta de cobro por canje y el marco legal de la plataforma.
+                          </p>
+                        </div>
+                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                          <a
+                            href="/tutorial-tienda.html"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '6px',
+                              padding: '8px 14px',
+                              borderRadius: '10px',
+                              background: 'rgba(255,255,255,0.18)',
+                              color: '#FFFFFF',
+                              fontWeight: 800,
+                              fontSize: '0.78rem',
+                              textDecoration: 'none',
+                              border: '1px solid rgba(255,255,255,0.3)'
+                            }}
+                          >
+                            <ExternalLink size={14} />
+                            <span>Ver Tutorial Visual</span>
+                          </a>
+                          <a
+                            href={`https://wa.me/${supportWa}?text=${encodeURIComponent(`Hola Soporte Fidely, te escribo desde la tienda "${safeStore.name}" (ID: ${safeStore.id}).`)}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '6px',
+                              padding: '8px 14px',
+                              borderRadius: '10px',
+                              background: '#FFFFFF',
+                              color: '#70092B',
+                              fontWeight: 800,
+                              fontSize: '0.78rem',
+                              textDecoration: 'none'
+                            }}
+                          >
+                            <Send size={14} />
+                            <span>Contactar Soporte</span>
+                          </a>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 1. Cómo funciona */}
+                    <div className="glass-panel" style={{ padding: '20px 22px', background: '#FFFFFF', borderRadius: '16px', border: '1px solid var(--border-subtle)' }}>
+                      <h3 style={{ margin: '0 0 12px', fontSize: '1.02rem', fontWeight: 900, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <Store size={18} color="#70092B" />
+                        <span>1. ¿Cómo funciona Fidely Club en tu tienda?</span>
+                      </h3>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '12px' }}>
+                        <div style={{ padding: '12px 14px', borderRadius: '12px', background: '#FAF8F5', border: '1px solid #EDE2D5' }}>
+                          <div style={{ fontWeight: 800, fontSize: '0.82rem', color: '#70092B', marginBottom: '4px' }}>Paso 1: Configura tu Tarjeta</div>
+                          <div style={{ fontSize: '0.77rem', color: 'var(--text-muted)', lineHeight: 1.45 }}>
+                            Defines la meta de sellos ({stampsExample} sellos), tus premios y el consumo mínimo por sello (<strong>US${minStampUsd.toFixed(2)}</strong>). Una vez fijado el consumo mínimo, solo puede actualizarse 1 vez cada 2 meses vía Panel Admin.
+                          </div>
+                        </div>
+                        <div style={{ padding: '12px 14px', borderRadius: '12px', background: '#FAF8F5', border: '1px solid #EDE2D5' }}>
+                          <div style={{ fontWeight: 800, fontSize: '0.82rem', color: '#70092B', marginBottom: '4px' }}>Paso 2: Sella en Mostrador</div>
+                          <div style={{ fontSize: '0.77rem', color: 'var(--text-muted)', lineHeight: 1.45 }}>
+                            El cliente escanea tu <strong>QR de Mostrador</strong> o muestras tu cámara al QR del cliente tras validar que su compra cumple el monto mínimo.
+                          </div>
+                        </div>
+                        <div style={{ padding: '12px 14px', borderRadius: '12px', background: '#FAF8F5', border: '1px solid #EDE2D5' }}>
+                          <div style={{ fontWeight: 800, fontSize: '0.82rem', color: '#70092B', marginBottom: '4px' }}>Paso 3: Canje y Cero Costo Fijo</div>
+                          <div style={{ fontSize: '0.77rem', color: 'var(--text-muted)', lineHeight: 1.45 }}>
+                            No pagas mensualidades ni suscripciones fijas. Solo se genera comisión cuando un cliente completa su tarjeta y canjea un premio.
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 2. Cómo se calcula el % de cobro */}
+                    <div className="glass-panel" style={{ padding: '20px 22px', background: '#FFFFFF', borderRadius: '16px', border: '1px solid var(--border-subtle)' }}>
+                      <h3 style={{ margin: '0 0 10px', fontSize: '1.02rem', fontWeight: 900, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <Calculator size={18} color="#70092B" />
+                        <span>2. ¿Cómo se calcula el % de cobro por canje de tarjeta?</span>
+                      </h3>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', marginBottom: '12px' }}>
+                        <span style={{ padding: '5px 12px', borderRadius: '99px', background: '#FDF2F4', border: '1px solid #FBCFE8', color: '#70092B', fontWeight: 800, fontSize: '0.78rem' }}>
+                          Tu tarifa actual: {effectivePct}% por canje
+                        </span>
+                        <span style={{ padding: '5px 12px', borderRadius: '99px', background: '#EEF2FF', border: '1px solid #C7D2FE', color: '#3730A3', fontWeight: 800, fontSize: '0.78rem' }}>
+                          Origen: {storeSubDetails?.commissionSource === 'STORE'
+                            ? 'Tarifa personalizada de tienda'
+                            : storeSubDetails?.commissionSource === 'CATEGORY'
+                              ? `Rubro (${safeStore.category || 'Comercio'})`
+                              : 'Tarifa base global'}
+                        </span>
+                        <span style={{ padding: '5px 12px', borderRadius: '99px', background: '#FEF3C7', border: '1px solid #FDE68A', color: '#92400E', fontWeight: 800, fontSize: '0.78rem' }}>
+                          Tope de corte: US${creditLimit.toFixed(2)}
+                        </span>
+                      </div>
+
+                      <div style={{ fontSize: '0.82rem', color: 'var(--text-main)', lineHeight: 1.55, display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                        <div>
+                          <strong>Fórmula:</strong> <code>Comisión = Consumo Acumulado de la Tarjeta × {effectivePct}%</code>
+                        </div>
+                        <ul style={{ margin: 0, paddingLeft: '18px', color: 'var(--text-muted)', fontSize: '0.79rem', lineHeight: 1.55 }}>
+                          <li>
+                            <strong>Con facturas registradas en caja:</strong> se suman los montos reales de las compras validadas asociadas a los sellos de esa tarjeta.
+                          </li>
+                          <li>
+                            <strong>Sellos por QR sin monto de factura:</strong> cada sello se calcula multiplicando por el <strong>consumo mínimo por sello</strong> configurado por tu tienda (<strong>US${minStampUsd.toFixed(2)}</strong>).
+                          </li>
+                          <li>
+                            <strong>Ejemplo con tus parámetros actuales:</strong> Si un cliente completa <strong>{stampsExample} sellos</strong> con el mínimo de <strong>US${minStampUsd.toFixed(2)}</strong> por visita, acumula <strong>US${exampleTotalSpend.toFixed(2)}</strong> en ventas y la comisión ({effectivePct}%) es de <strong>US${exampleCommission.toFixed(2)}</strong>.
+                          </li>
+                          <li>
+                            <strong>Liquidación:</strong> Las comisiones se van sumando en tu <em>Estado de Cuenta</em>. Al alcanzar el tope de corte (<strong>US${creditLimit.toFixed(2)}</strong>), liquidas el saldo por Pago Móvil a tasa oficial BCV.
+                          </li>
+                        </ul>
+                      </div>
+                    </div>
+
+                    {/* 3. Información Legal, Términos y Condiciones */}
+                    <div className="glass-panel" style={{ padding: '20px 22px', background: '#FFFFFF', borderRadius: '16px', border: '1px solid var(--border-subtle)' }}>
+                      <h3 style={{ margin: '0 0 12px', fontSize: '1.02rem', fontWeight: 900, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <ShieldCheck size={18} color="#70092B" />
+                        <span>3. Información Legal, Términos y Condiciones de Uso</span>
+                      </h3>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', fontSize: '0.78rem', color: 'var(--text-muted)', lineHeight: 1.55 }}>
+                        <div>
+                          <strong style={{ color: 'var(--text-main)' }}>a) Naturaleza del Servicio:</strong> Fidely Club / Conecta2 provee la infraestructura digital de tarjetas de fidelidad y terminal POS sin costo fijo mensual, aplicando únicamente la comisión porcentual vigente sobre los canjes completados.
+                        </div>
+                        <div>
+                          <strong style={{ color: 'var(--text-main)' }}>b) Responsabilidad del Comercio:</strong> El comercio afiliado es responsable de definir con claridad sus premios, verificar en mostrador que cada compra cumpla el consumo mínimo antes de otorgar sellos y entregar el beneficio al cliente cuando complete su tarjeta.
+                        </div>
+                        <div>
+                          <strong style={{ color: 'var(--text-main)' }}>c) Política de Consumo Mínimo:</strong> Una vez configurado el monto mínimo por sello, este queda bloqueado y solo podrá actualizarse <strong>1 vez cada 2 meses</strong> previa solicitud al Panel Administrativo, garantizando estabilidad de reglas para clientes y liquidaciones.
+                        </div>
+                        <div>
+                          <strong style={{ color: 'var(--text-main)' }}>d) Auditoría y Prevención de Fraude:</strong> Todas las operaciones (sellos, compras, canjes y liquidaciones) quedan registradas con fecha, hora y usuario autorizador. Cualquier intento de manipulación, autoasignación o evasión de comisiones podrá resultar en la suspensión de la cuenta.
+                        </div>
+                        <div>
+                          <strong style={{ color: 'var(--text-main)' }}>e) Privacidad y Protección de Datos:</strong> La información de clientes registrada en la red Fidely Club es de uso exclusivo para la gestión de fidelización y notificaciones autorizadas; queda prohibida su comercialización o cesión a terceros.
+                        </div>
+                        <div>
+                          <strong style={{ color: 'var(--text-main)' }}>f) Pagos y Verificación:</strong> Los reportes de Pago Móvil para liquidar comisiones deben incluir referencia válida y quedan sujetos a verificación administrativa antes de restablecer el límite operativo.
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
 
 
 
