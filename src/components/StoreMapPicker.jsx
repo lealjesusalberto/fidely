@@ -3,6 +3,94 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { Search, Navigation, Crosshair, MapPin, ZoomIn, ZoomOut } from 'lucide-react';
 
+// Decodificador estándar de Google Plus Codes (Open Location Code)
+const OLC_ALPHABET = '23456789CFGHJMPQRVWX';
+const OLC_PAIR_RESOLUTIONS = [20.0, 1.0, 0.05, 0.0025, 0.000125];
+
+function decodeFullPlusCode(fullCode) {
+  const clean = fullCode.toUpperCase().replace(/\+/g, '').replace(/0/g, '');
+  let lat = -90.0;
+  let lng = -180.0;
+  let latPlace = 400.0;
+  let lngPlace = 400.0;
+
+  const pairCount = Math.min(10, Math.floor(clean.length / 2) * 2);
+  for (let i = 0; i < pairCount; i += 2) {
+    latPlace /= 20.0;
+    lngPlace /= 20.0;
+    const latDigit = OLC_ALPHABET.indexOf(clean[i]);
+    const lngDigit = OLC_ALPHABET.indexOf(clean[i + 1]);
+    if (latDigit < 0 || lngDigit < 0) return null;
+    lat += latDigit * latPlace;
+    lng += lngDigit * lngPlace;
+  }
+
+  for (let i = 10; i < clean.length; i++) {
+    latPlace /= 5.0;
+    lngPlace /= 4.0;
+    const digit = OLC_ALPHABET.indexOf(clean[i]);
+    if (digit < 0) return null;
+    const row = Math.floor(digit / 4);
+    const col = digit % 4;
+    lat += row * latPlace;
+    lng += col * lngPlace;
+  }
+
+  return {
+    lat: parseFloat((lat + latPlace / 2.0).toFixed(6)),
+    lng: parseFloat((lng + lngPlace / 2.0).toFixed(6))
+  };
+}
+
+function encodePrefixPairs(lat, lng, prefixLen) {
+  let adjLat = Math.min(90, Math.max(-90, lat)) + 90.0;
+  let adjLng = ((lng + 180.0) % 360.0 + 360.0) % 360.0;
+  let code = '';
+  let latRes = 400.0;
+  let lngRes = 400.0;
+  for (let i = 0; i < prefixLen / 2; i++) {
+    latRes /= 20.0;
+    lngRes /= 20.0;
+    const latDigit = Math.min(19, Math.floor(adjLat / latRes));
+    const lngDigit = Math.min(19, Math.floor(adjLng / lngRes));
+    adjLat -= latDigit * latRes;
+    adjLng -= lngDigit * lngRes;
+    code += OLC_ALPHABET[latDigit] + OLC_ALPHABET[lngDigit];
+  }
+  return code;
+}
+
+function recoverAndDecodePlusCode(shortOrFullCode, refLat, refLng) {
+  const upper = shortOrFullCode.toUpperCase().trim();
+  const plusIdx = upper.indexOf('+');
+  if (plusIdx < 0) return null;
+
+  if (plusIdx >= 8) {
+    return decodeFullPlusCode(upper);
+  }
+
+  const paddingLen = 8 - plusIdx;
+  const resolution = OLC_PAIR_RESOLUTIONS[Math.floor(paddingLen / 2) - 1] || 1.0;
+  const prefix = encodePrefixPairs(refLat, refLng, paddingLen);
+  const fullCode = prefix + upper;
+  const decoded = decodeFullPlusCode(fullCode);
+  if (!decoded) return null;
+
+  let lat = decoded.lat;
+  let lng = decoded.lng;
+  const halfRes = resolution / 2.0;
+  if (refLat + halfRes < lat && lat - resolution >= -90) lat -= resolution;
+  else if (refLat - halfRes > lat && lat + resolution <= 90) lat += resolution;
+
+  if (refLng + halfRes < lng) lng -= resolution;
+  else if (refLng - halfRes > lng) lng += resolution;
+
+  return {
+    lat: parseFloat(lat.toFixed(6)),
+    lng: parseFloat(lng.toFixed(6))
+  };
+}
+
 // Custom Pin Icon using HTML/SVG to avoid broken image assets
 const createStorePinIcon = () => {
   return L.divIcon({
@@ -243,6 +331,16 @@ export default function StoreMapPicker({
     if (!input) return null;
     const trimmed = input.trim();
 
+    // 0. Coordenadas dentro de URL o formato @lat,lng (ej. Google Maps)
+    const atMatch = trimmed.match(/@(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)/);
+    if (atMatch) {
+      const lat = parseFloat(atMatch[1]);
+      const lng = parseFloat(atMatch[2]);
+      if (!isNaN(lat) && !isNaN(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
+        return { lat, lng };
+      }
+    }
+
     // 1. Formato decimal (ej. "10.4806, -66.9036" o "10.4806 -66.9036")
     const decMatch = trimmed.match(/^\s*(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)\s*$/);
     if (decMatch) {
@@ -309,6 +407,42 @@ export default function StoreMapPicker({
       const mapCenter = mapInstanceRef.current?.getCenter?.();
       const cLat = mapCenter ? mapCenter.lat : defaultCenter[0];
       const cLng = mapCenter ? mapCenter.lng : defaultCenter[1];
+
+      // Soporte nativo para Google Plus Codes (ej. "HRHC+F72, Mérida 5101, Mérida" o "76HWHRHC+F72")
+      const plusMatch = q.match(/\b([23456789CFGHJMPQRVWX]{2,8}\+[23456789CFGHJMPQRVWX]{2,3})\b/i);
+      if (plusMatch) {
+        const plusCode = plusMatch[1].toUpperCase();
+        const plusIdx = plusCode.indexOf('+');
+        let refLat = cLat;
+        let refLng = cLng;
+
+        if (plusIdx < 8) {
+          const localityRaw = q.replace(plusMatch[0], '').replace(/^[\s,]+|[\s,]+$/g, '');
+          const localityClean = localityRaw.replace(/\b\d{4,5}\b/g, '').replace(/\s+/g, ' ').replace(/^[\s,]+|[\s,]+$/g, '');
+          const localityQueries = [localityClean, localityRaw].filter(Boolean);
+          for (const locQ of localityQueries) {
+            const locResults = await queryGeocodeProviders(locQ, cLat, cLng);
+            if (locResults.length > 0) {
+              refLat = locResults[0].lat;
+              refLng = locResults[0].lng;
+              break;
+            }
+          }
+        }
+
+        const plusCoords = recoverAndDecodePlusCode(plusCode, refLat, refLng);
+        if (plusCoords) {
+          applyMapPoint(plusCoords.lat, plusCoords.lng, 17);
+          setSearchResults([{
+            id: `plus-${plusCode}`,
+            label: `${plusCode} (${plusCoords.lat}, ${plusCoords.lng})`,
+            lat: plusCoords.lat,
+            lng: plusCoords.lng
+          }]);
+          setIsSearching(false);
+          return;
+        }
+      }
 
       let results = await queryGeocodeProviders(q, cLat, cLng);
 
